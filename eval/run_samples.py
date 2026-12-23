@@ -9,6 +9,7 @@ It uses its own Postgres schema (`ndr_eval`) and removes it afterwards.
 """
 import asyncio
 import json
+import os
 import sys
 from collections import defaultdict
 from datetime import date, timedelta
@@ -27,7 +28,7 @@ from app.models import Message, Shipment, TimelineEvent  # noqa: E402
 from app.safety import guard  # noqa: E402
 
 SAMPLES = ROOT / "data" / "pack" / "sample_conversations.jsonl"
-SCHEMA = "ndr_eval"
+SCHEMA = f"ndr_eval_{os.getpid()}"
 TODAY = date(2026, 12, 23)        # a Wednesday, so offsets 1 and 2 are valid days
 PARALLEL = 12                     # conversations run at the same time
 TMS_LANGUAGES = ("en", "hi", "ta")
