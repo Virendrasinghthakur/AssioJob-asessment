@@ -1,1 +1,147 @@
-"""TODO: see CLAUDE.md section 5."""
+"""Customer chat endpoints: what the WhatsApp-style web chat calls.
+
+The conversation id in the URL is the customer's only "login": it is a random
+32-character id sent to them in a link. Because of that these endpoints never
+return the phone number or the stored address, only the chat itself.
+
+All conversation logic lives in agent/machine.py; this file only translates
+between HTTP and the state machine.
+"""
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app import events
+from app.agent import machine
+from app.db import get_session
+from app.models import Conversation, Message, Shipment
+from app.tms.client import get_client
+
+router = APIRouter(prefix="/api/chat")
+
+MAX_TEXT_LENGTH = 2000          # far longer than any real chat message
+KEEP_ALIVE_SECONDS = 20         # free hosting drops a stream that stays silent for long
+
+# no-cache: a proxy must not store the stream. X-Accel-Buffering: tells nginx-style
+# proxies to pass each event on at once instead of collecting them.
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+class MessageRequest(BaseModel):
+    text: str
+
+
+# ---------------------------------------------------------------------------
+# Helpers shared with api/ops.py
+# ---------------------------------------------------------------------------
+
+def clean_text(text: str) -> str:
+    """Trim the text and reject it if it is empty or too long.
+
+    We raise the 422 ourselves (instead of using pydantic limits) so that
+    `detail` is one readable sentence the frontend can show as it is.
+    """
+    text = text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="The message is empty")
+    if len(text) > MAX_TEXT_LENGTH:
+        raise HTTPException(status_code=422, detail=f"The message is longer than {MAX_TEXT_LENGTH} characters")
+    return text
+
+
+async def load_conversation(session: AsyncSession, conversation_id: str) -> Conversation:
+    conversation = await session.get(Conversation, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="No such conversation")
+    return conversation
+
+
+async def load_messages(session: AsyncSession, conversation_id: str) -> list[dict]:
+    """Every message of one conversation, oldest first, in the API shape."""
+    # The id is an auto-increment number, so id order is the order they were stored in.
+    rows = await session.scalars(
+        select(Message).where(Message.conversation_id == conversation_id).order_by(Message.id)
+    )
+    return [events.message_dict(message) for message in rows]
+
+
+def format_sse(event: str, data: dict) -> str:
+    """One server-sent event: a name line, a data line and an empty line."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+async def event_stream(channel: str, keep_alive_seconds: float = KEEP_ALIVE_SECONDS):
+    """Yield everything published on `channel` as server-sent events, for ever.
+
+    Lines that start with ":" are comments; browsers ignore them. We send one
+    straight away (so the client knows the stream is open) and one whenever
+    nothing happened for `keep_alive_seconds`.
+    """
+    queue = events.subscribe(channel)
+    try:
+        yield ": connected\n\n"
+        while True:
+            try:
+                event, data = await asyncio.wait_for(queue.get(), timeout=keep_alive_seconds)
+            except asyncio.TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
+            yield format_sse(event, data)
+    finally:
+        # Runs when the client disconnects (the server cancels this generator).
+        events.unsubscribe(channel, queue)
+
+
+def sse_response(channel: str) -> StreamingResponse:
+    return StreamingResponse(event_stream(channel), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/{conversation_id}")
+async def get_chat(conversation_id: str, session: AsyncSession = Depends(get_session)) -> dict:
+    """The chat as the customer sees it when they open the link."""
+    conversation = await load_conversation(session, conversation_id)
+    shipment = await session.get(Shipment, conversation.awb)
+    return {
+        "conversation_id": conversation.id,
+        "state": conversation.state,
+        "language": conversation.language,
+        "brand": shipment.brand or "",
+        "messages": await load_messages(session, conversation.id),
+    }
+
+
+@router.post("/{conversation_id}/messages")
+async def post_message(conversation_id: str, body: MessageRequest,
+                       session: AsyncSession = Depends(get_session)) -> dict:
+    """Deliver one customer message. Returns once the agent has finished acting
+    on it, including any write to the TMS."""
+    text = clean_text(body.text)
+    conversation = await load_conversation(session, conversation_id)
+    shipment = await session.get(Shipment, conversation.awb)
+    client = get_client(conversation.tms_api_key)     # the key this conversation started with
+
+    replies = await machine.handle_customer_message(session, conversation, shipment, text, client)
+    events.publish_conversation_changed(conversation.id, replies)
+    return {
+        "messages": [events.message_dict(message) for message in replies],
+        "state": conversation.state,      # lets the page lock the input once the chat is closed
+    }
+
+
+@router.get("/{conversation_id}/events")
+async def chat_events(conversation_id: str, session: AsyncSession = Depends(get_session)) -> StreamingResponse:
+    """Live stream of new agent and ops messages for this chat (event `message`)."""
+    await load_conversation(session, conversation_id)
+    # The stream can stay open for hours. Give the database connection back
+    # now, otherwise every open chat would hold one from the pool.
+    await session.close()
+    return sse_response(f"chat:{conversation_id}")
