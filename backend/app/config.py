@@ -36,3 +36,8 @@ HANDOFF_AFTER_MINUTES = int(os.getenv("HANDOFF_AFTER_MINUTES", "60"))
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 OPS_CONTACT = os.getenv("OPS_CONTACT", "") or "the Dellivery support desk"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "")
+
+# Cost model for "cost per rescued shipment" (G1). Web chat has no per-message fee;
+# on WhatsApp this would be the conversation fee.
+CHANNEL_COST_PER_CONVERSATION_INR = float(os.getenv("CHANNEL_COST_PER_CONVERSATION_INR", "0"))
+LLM_COST_PER_CALL_INR = float(os.getenv("LLM_COST_PER_CALL_INR", "0.01"))

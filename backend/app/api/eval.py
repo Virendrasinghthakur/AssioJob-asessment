@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import events
 from app.agent import machine
 from app.db import get_session
 from app.models import Conversation, Shipment
@@ -37,6 +38,7 @@ async def start(body: StartRequest, session: AsyncSession = Depends(get_session)
         raise HTTPException(status_code=404, detail="No NDR found for this AWB")
 
     conversation, messages = await machine.start_conversation(session, ndr, body.tms_api_key)
+    events.publish_conversation_changed(conversation.id, messages)     # live update for the console
     return {"conversation_id": conversation.id, "messages": [{"text": m.text} for m in messages]}
 
 
@@ -50,4 +52,5 @@ async def message(conversation_id: str, body: MessageRequest, session: AsyncSess
     client = get_client(conversation.tms_api_key)     # the key this conversation started with
 
     replies = await machine.handle_customer_message(session, conversation, shipment, body.text, client)
+    events.publish_conversation_changed(conversation.id, replies)
     return {"messages": [{"text": m.text} for m in replies]}
