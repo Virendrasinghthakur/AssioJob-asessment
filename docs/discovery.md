@@ -33,14 +33,6 @@ double reschedule when a vendor retried a write.
 An agent that reads NDR events from the TMS, messages the customer on a web chat within minutes, collects
 one of four fixes, reads it back, and writes it to the TMS only after the customer says yes.
 
-| Failure reason | Opening question | Likely outcome |
-|---|---|---|
-| Customer not reachable | Which day and slot suit you? | Re-attempt |
-| Address issue | House number, landmark, pincode? | Address update |
-| Future delivery requested | Which day and slot? | Re-attempt |
-| Customer refused | Deliver again, or return? | Re-attempt or RTO |
-| COD not ready | Another day, or pay online? | Re-attempt or prepaid |
-
 ## Success metrics
 
 | Metric | Today | Pilot target (4 weeks) | How we measure it |
@@ -97,11 +89,3 @@ sandbox does not provide.
 | A promise made in the brand's name | Brand bills Dellivery | Templates only, promise guard on agent and desk messages |
 | Customers do not open a web link | Low reach | Measure open rate in week 1; move to WhatsApp if it is low |
 | Hindi and Tamil wording reads unnaturally | Lower reply rate | Native review of templates before go-live |
-
-## Week 1 of a real rollout: what we would measure
-
-- Reach: share of NDR customers who open the chat and who reply, by language and by reason.
-- Share of conversations resolved without a human, and why the rest were handed over.
-- Share of messages the rules could not parse, to grow the vocabulary.
-- Every write compared with the TMS timeline, to prove zero duplicates.
-- Delivery success of agent-booked re-attempts against desk-booked ones.
