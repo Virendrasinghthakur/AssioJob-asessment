@@ -530,3 +530,30 @@ async def test_brand_languages_and_tone(session):
     formal = await machine.load_brand_settings(session, "HindiFirst")
     assert machine.send_reminder(session, chat.conversation, chat.shipment, formal).text.startswith("नमस्ते Asha Rao,")
     assert machine.send_reminder(session, plain.conversation, plain.shipment).text.startswith("Hello Asha,")
+
+
+async def test_only_a_real_yes_confirms_and_landmark_answers_are_taken_as_names(session):
+    # "don't deliver it" at the read-back must never write the pending re-attempt.
+    first = await open_chat(session, "YES1")
+    await first.say("tomorrow morning")
+    assert first.state == "awaiting_confirmation"
+    await first.say("don't deliver it")
+    await first.say("mat deliver karo")
+    assert first.tms.writes == []
+    assert first.state != "closed"
+
+    # "haan bhej do" starts with a yes-word, so it confirms.
+    second = await open_chat(session, "YES2")
+    await second.say("tomorrow morning")
+    await second.say("haan bhej do")
+    assert [action for action, _ in second.tms.writes] == ["reattempt"]
+    assert second.state == "closed"
+
+    # A landmark that contains a slot or day word is still a landmark.
+    third = await open_chat(session, "YES3", reason="ADDRESS_ISSUE")
+    assert await third.say("Flat 302, Shanti Apartments, Sector 21") == third.said("ask_landmark")
+    assert await third.say("koi landmark nahi hai") == third.said("ask_landmark", "hinglish")
+    assert await third.say("Morning Star School") == third.said("ask_pincode")
+    assert third.pending["landmark"] == "Morning Star School"
+    assert third.pending["line1"] == "Flat 302, Shanti Apartments, Sector 21"
+    assert third.tms.writes == []

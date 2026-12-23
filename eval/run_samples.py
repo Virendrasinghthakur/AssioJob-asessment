@@ -84,7 +84,7 @@ async def run_one(sample: dict, sessions) -> tuple[bool, str, bool]:
             machine.hand_to_ops(session, conversation, reason="no_reply")
             await session.commit()
 
-        events = (await session.execute(select(TimelineEvent).where(TimelineEvent.awb == ndr["awb"]))).scalars().all()
+        events = (await session.execute(select(TimelineEvent).where(TimelineEvent.awb == ndr["awb"]).order_by(TimelineEvent.id))).scalars().all()
         agent_texts = (await session.execute(select(Message.text).where(
             Message.conversation_id == conversation.id, Message.sender == "agent"))).scalars().all()
 

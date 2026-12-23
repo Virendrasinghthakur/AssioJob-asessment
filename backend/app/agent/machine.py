@@ -203,9 +203,12 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
         pending.pop("unclear_count", None)
 
     # "haan bhej do" / "yes, please deliver" parses as a re-attempt request with
-    # no day or slot. While we wait for a yes on a delivery outcome, that is a yes.
+    # no day or slot. While we wait for a yes on a delivery outcome, that is a yes,
+    # but only when the message really starts with a yes-word. Anything else
+    # ("don't deliver it") gets the read-back again instead of a write.
     if (conversation.state == "awaiting_confirmation" and intent == "reattempt"
-            and parsed.day_offset is None and parsed.slot is None and pending.get("intent") != "rto"):
+            and parsed.day_offset is None and parsed.slot is None and pending.get("intent") != "rto"
+            and _starts_with_yes(text)):
         intent = "confirm"
 
     if intent == "confirm" and conversation.state == "awaiting_confirmation":
@@ -215,6 +218,22 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
         _set_pending(conversation, {})
         conversation.state = "collecting"
         return [_say(session, conversation, "denied")]
+
+    # We asked for a landmark or a house number. Short free text is the answer,
+    # even when the parser sees a slot or day word in it ("Morning Star School",
+    # "Sunday market"). "No landmark" gets the question again.
+    asking = pending.get("asking")
+    if asking in ("landmark", "line1"):
+        if intent == "deny":
+            return [_say(session, conversation, f"ask_{asking}")]
+        looks_like_a_name = intent == "reattempt" and len(text.split()) <= 4
+        if intent in ("unclear", "off_topic") or looks_like_a_name:
+            answer = Parsed(intent="address_update")
+            if asking == "landmark":
+                answer.landmark = LANDMARK_PREFIX.sub("", text).strip(" .,")
+            else:
+                answer.line1 = text.strip(" .,")
+            return await _collect_address(session, conversation, pending, answer, client)
 
     # The brand has switched this action off: say so, collect nothing, stay open.
     if intent in ACTIONS and intent not in settings.allowed_actions:
@@ -235,17 +254,6 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
         _set_pending(conversation, {"intent": "rto"})
         conversation.state = "awaiting_confirmation"
         return [_ask_confirmation(session, conversation, shipment, today)]
-
-    # We asked for a landmark or a house number and got free text the parser
-    # could not label: take the text itself as the answer.
-    asking = pending.get("asking")
-    if asking in ("landmark", "line1") and intent in ("unclear", "off_topic"):
-        answer = Parsed(intent="address_update")
-        if asking == "landmark":
-            answer.landmark = LANDMARK_PREFIX.sub("", text).strip(" .,")
-        else:
-            answer.line1 = text.strip(" .,")
-        return await _collect_address(session, conversation, pending, answer, client)
 
     # Not understood (or a bare yes/no that answers nothing).
     if conversation.state == "awaiting_confirmation":
@@ -533,6 +541,16 @@ def _event(session, awb: str, type_: str, detail: dict) -> None:
 def _set_pending(conversation, pending: dict) -> None:
     # Assign a new dict: SQLAlchemy does not notice changes made inside a JSON value.
     conversation.pending = dict(pending)
+
+
+# First words that make "... bhej do" / "... please deliver" a yes at the read-back.
+YES_WORDS = ("yes", "yeah", "yep", "ok", "okay", "sure", "haan", "han", "ha", "ji", "theek", "thik", "sahi",
+             "हाँ", "हां", "जी", "ठीक", "सही", "ஆம்", "ஆமா", "சரி")
+
+
+def _starts_with_yes(text: str) -> bool:
+    words = text.strip().lower().replace(",", " ").replace(".", " ").split()
+    return bool(words) and words[0] in YES_WORDS
 
 
 def _is_answer_to_our_question(conversation) -> bool:
