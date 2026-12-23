@@ -3,8 +3,8 @@
 This is the only place that decides what the agent says and what gets written
 to the TMS. The order for every customer message is fixed:
 
-1. STOP check (always first).
-2. Detect the language.
+1. Detect the language (limited to the languages the brand allows).
+2. STOP check. Nothing below can prevent an opt-out.
 3. rules.py parses the text. Only if it cannot decide, the LLM fallback is tried.
 4. This module validates the result, moves the state and picks reply templates.
 5. A write to the TMS happens only after the customer says yes (except opt-out).
@@ -14,8 +14,11 @@ plus handed_to_ops and opted_out.
 
 `conversation.pending` holds what we have collected so far, for example
 {"intent": "reattempt", "date": "2026-12-24", "slot": "morning"}.
+
+Each brand can have a row in `brand_config` (see BrandSettings below).
 """
 import re
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import config
 from app.agent import dates, language, llm, rules, templates
 from app.agent.outcome import Parsed
-from app.models import Conversation, Message, Shipment, TimelineEvent, utcnow
+from app.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent, utcnow
 from app.safety import guard
 from app.tms.client import TMSClient, TMSError, TMSUnavailable
 from app.tms.writeback import execute_write
@@ -33,9 +36,41 @@ KNOWN_REASONS = ("CUSTOMER_NOT_REACHABLE", "ADDRESS_ISSUE", "FUTURE_DELIVERY_REQ
 OPENING_LANGUAGES = ("en", "hi", "ta")      # the TMS never sends "hinglish"
 MAX_UNCLEAR_IN_A_ROW = 3                    # after this many, a human takes over
 RESCUED_OUTCOMES = ("reattempt", "address_update", "prepaid")
+ACTIONS = ("reattempt", "address_update", "prepaid", "rto")    # what a brand can switch on or off
 
 # Words customers put in front of a landmark; we store the landmark without them.
 LANDMARK_PREFIX = re.compile(r"^\s*(near( to)?|opp(osite)?\.?|behind|beside|next to)\s+", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Per-brand settings (requirement G2)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BrandSettings:
+    """One brand's row from `brand_config`. These defaults apply to a brand with no row."""
+    tone: str = "friendly"
+    allowed_actions: tuple = ACTIONS
+    languages: tuple = templates.LANGUAGES
+
+
+async def load_brand_settings(session: AsyncSession, brand: str | None) -> BrandSettings:
+    """Read the brand's settings (one query). Values we do not know are ignored."""
+    row = await session.get(BrandConfig, brand) if brand else None
+    if row is None:
+        return BrandSettings()
+    languages = tuple(lang for lang in (row.languages or []) if lang in templates.LANGUAGES)
+    return BrandSettings(
+        tone=row.tone or "friendly",
+        allowed_actions=tuple(action for action in (row.allowed_actions or []) if action in ACTIONS),
+        # A row with no usable language would leave us unable to speak at all.
+        languages=languages or templates.LANGUAGES,
+    )
+
+
+def _brand_language(wanted: str, settings: BrandSettings) -> str:
+    """The language to reply in: the customer's, or the brand's first one if theirs is not allowed."""
+    return wanted if wanted in settings.languages else settings.languages[0]
 
 
 # ---------------------------------------------------------------------------
@@ -65,11 +100,12 @@ async def start_conversation(session: AsyncSession, ndr: dict, tms_api_key: str)
     shipment.tms_api_key = tms_api_key
     await session.flush()       # the shipment row must exist before the conversation points at it
 
+    settings = await load_brand_settings(session, shipment.brand)
     hint = shipment.language_hint
     conversation = Conversation(
         awb=shipment.awb,
         state="opened",
-        language=hint if hint in OPENING_LANGUAGES else "en",
+        language=_brand_language(hint if hint in OPENING_LANGUAGES else "en", settings),
         tms_api_key=tms_api_key,
         pending={},
     )
@@ -78,7 +114,7 @@ async def start_conversation(session: AsyncSession, ndr: dict, tms_api_key: str)
 
     _event(session, shipment.awb, "ndr_received", {"reason_code": shipment.reason_code, "conversation_id": conversation.id})
     reason = shipment.reason_code if shipment.reason_code in KNOWN_REASONS else "CUSTOMER_NOT_REACHABLE"
-    opening = _say(session, conversation, f"opening_{reason}", **_customer_values(shipment))
+    opening = _say(session, conversation, f"opening_{reason}", **_customer_values(shipment, settings))
     await session.commit()
     return conversation, [opening]
 
@@ -103,7 +139,14 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
     conversation.last_customer_message_at = utcnow()
     _event(session, conversation.awb, "message_received", {})
 
-    # 1. STOP comes before everything else, even during a human takeover.
+    # 1. Reply in the language of the customer's last message, if the brand
+    #    allows it. Done first so that even the opt-out confirmation uses it.
+    settings = await load_brand_settings(session, shipment.brand)
+    detected = language.detect(text, hint=conversation.language)
+    conversation.language = _brand_language(detected, settings)
+
+    # 2. STOP comes before everything else, even during a human takeover,
+    #    and whatever the brand's settings say.
     if rules.is_stop(text):
         replies = await _opt_out(session, conversation, client)
         await session.commit()
@@ -114,8 +157,12 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
         await session.commit()
         return []
 
-    # 2. Reply in the language of the customer's last message.
-    conversation.language = language.detect(text, hint=conversation.language)
+    # "writing" is only ever seen here if an earlier request died in the middle
+    # of a TMS write. The outcome is still in `pending`, so go back to the
+    # confirmation step: a yes sends the same write again, and its idempotency
+    # key stops the TMS from applying it twice.
+    if conversation.state == "writing":
+        conversation.state = "awaiting_confirmation"
 
     # 3. Rules first; the LLM only when the rules cannot decide.
     parsed = rules.parse(text, today)
@@ -129,13 +176,14 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
     if conversation.state == "closed":
         replies = _after_close(session, conversation, parsed)
     else:
-        replies = await _decide(session, conversation, shipment, text, parsed, client, today)
+        replies = await _decide(session, conversation, shipment, text, parsed, client, today, settings)
 
     await session.commit()
     return replies
 
 
-async def _decide(session, conversation, shipment, text, parsed: Parsed, client, today) -> list[Message]:
+async def _decide(session, conversation, shipment, text, parsed: Parsed, client, today,
+                  settings: BrandSettings) -> list[Message]:
     intent = parsed.intent
     pending = dict(conversation.pending or {})
 
@@ -148,7 +196,10 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
     if intent == "off_topic" and not _is_answer_to_our_question(conversation):
         return [_say(session, conversation, "redirect")]
 
-    if intent != "unclear":
+    # A message we understood resets the count of unclear ones. A bare yes or
+    # no does not: it only means something at the confirmation step, where it
+    # is handled below and never reaches the counter.
+    if intent not in ("unclear", "confirm", "deny"):
         pending.pop("unclear_count", None)
 
     # "haan bhej do" / "yes, please deliver" parses as a re-attempt request with
@@ -164,6 +215,10 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
         _set_pending(conversation, {})
         conversation.state = "collecting"
         return [_say(session, conversation, "denied")]
+
+    # The brand has switched this action off: say so, collect nothing, stay open.
+    if intent in ACTIONS and intent not in settings.allowed_actions:
+        return [_say(session, conversation, "action_not_available")]
 
     if intent == "reattempt":
         return _collect_reattempt(session, conversation, pending, parsed, today)
@@ -412,7 +467,9 @@ async def _opt_out(session, conversation, client) -> list[Message]:
 def _mark_opted_out(conversation) -> None:
     conversation.opted_out = True
     conversation.state = "opted_out"
-    conversation.outcome = "opt_out"
+    # A STOP after we already closed keeps the earlier outcome: a booked
+    # re-attempt is still booked in the TMS and still counts as rescued.
+    conversation.outcome = conversation.outcome or "opt_out"
     conversation.resolved_at = conversation.resolved_at or utcnow()
     conversation.pending = {}
 
@@ -441,9 +498,13 @@ def hand_to_ops(session, conversation, reason: str) -> Message:
     return message
 
 
-def send_reminder(session, conversation, shipment) -> Message:
-    """The single reminder after silence. The caller checks the timing."""
-    message = _say(session, conversation, "reminder", **_customer_values(shipment))
+def send_reminder(session, conversation, shipment, settings: BrandSettings | None = None) -> Message:
+    """The single reminder after silence. The caller checks the timing.
+
+    Pass the result of load_brand_settings() to respect the brand's tone;
+    without it the reminder uses the defaults.
+    """
+    message = _say(session, conversation, "reminder", **_customer_values(shipment, settings or BrandSettings()))
     conversation.reminder_sent_at = utcnow()
     _event(session, conversation.awb, "reminder_sent", {})
     return message
@@ -487,9 +548,13 @@ def _reattempt_values(conversation, pending: dict, today: date) -> dict:
     }
 
 
-def _customer_values(shipment) -> dict:
-    first_name = (shipment.customer_name or "").split(" ")[0]
-    return {"name": first_name, "brand": shipment.brand or "", "amount": shipment.cod_amount or ""}
+def _customer_values(shipment, settings: BrandSettings) -> dict:
+    # Tone is deliberately minimal: a "formal" brand greets the customer by
+    # their full name, every other tone by their first name. We did not write
+    # a second copy of every template for a second tone.
+    full_name = (shipment.customer_name or "").strip()
+    name = full_name if settings.tone == "formal" else full_name.split(" ")[0]
+    return {"name": name, "brand": shipment.brand or "", "amount": shipment.cod_amount or ""}
 
 
 def _known_pii(shipment) -> dict:

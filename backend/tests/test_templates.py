@@ -41,6 +41,7 @@ CONTRACT = {
     "redirect": set(),
     "no_promise": set(),
     "clarify": set(),
+    "action_not_available": set(),
     "reminder": {"name", "brand"},
     "handed_to_ops": set(),
     "write_failed": set(),

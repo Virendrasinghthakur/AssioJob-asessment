@@ -419,6 +419,19 @@ TEMPLATES = {
         "செய்யலாம், முகவரியைத் திருத்தலாம், ஆன்லைன் பேமெண்டுக்கு மாற்றலாம், அல்லது "
         "பார்சலை விற்பனையாளருக்குத் திருப்பி அனுப்பலாம். உங்களுக்கு எது வேண்டும்?",
     },
+    # The brand has switched this action off (see brand_config). We name no
+    # alternatives here: which ones exist depends on the brand, and a list
+    # could read as a promise.
+    "action_not_available": {
+        "en": "Sorry, that option is not available for this order. "
+        "Please tell us how else we can help with your delivery.",
+        "hinglish": "Sorry, is order ke liye ye option available nahi hai. "
+        "Bataiye, delivery ke liye hum aur kya kar sakte hain?",
+        "hi": "माफ़ कीजिए, इस ऑर्डर के लिए यह विकल्प उपलब्ध नहीं है। "
+        "बताइए, डिलीवरी के लिए हम और क्या कर सकते हैं?",
+        "ta": "மன்னிக்கவும், இந்த ஆர்டருக்கு அந்த வசதி இல்லை. "
+        "டெலிவரிக்கு வேறு எப்படி உதவலாம் என்று சொல்லுங்கள்.",
+    },
     # Sent once if the customer has not answered. After this, ops take over.
     "reminder": {
         "en": "Hello {name}, a reminder from Dellivery: we could not deliver your {brand} "

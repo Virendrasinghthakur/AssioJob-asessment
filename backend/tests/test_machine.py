@@ -1,0 +1,532 @@
+"""Scenario tests for the conversation state machine (agent/machine.py).
+
+Each test plays one or more whole conversations against the real machine,
+parser, templates, promise guard, write-back and database. Only the TMS is
+replaced by a small fake that records every write.
+
+The test database is remote and slow, so there are few tests and each one
+checks many things along the way. Replies are compared with the exact template
+text, which also proves the reply language.
+"""
+from datetime import date
+
+import pytest
+
+from app.agent import machine, templates
+from app.models import BrandConfig, Shipment
+from app.safety import guard
+from app.tms.client import TMSError, TMSUnavailable
+
+WEDNESDAY = date(2026, 12, 23)      # the window is Wed 23 to Sat 26; Sunday 27 is outside it
+FRIDAY = date(2026, 12, 25)         # the window is Fri 25 to Mon 28; Sunday 27 is inside it
+PAYMENT_LINK = "https://pay.dellivery.example/"
+
+
+class FakeTMS:
+    """Stands in for TMSClient and keeps the little state the tests need."""
+
+    def __init__(self, not_serviceable=()):
+        self.writes: list[tuple[str, dict]] = []    # writes the TMS applied
+        self.calls: list[str] = []                  # every write call, also the rejected ones
+        self.not_serviceable = set(not_serviceable)
+        self.reject_once: dict[str, Exception] = {}  # action -> error raised by the next such write
+        self.lose_response = False                  # apply the write, then fail (the response is "lost")
+        self.next_attempt = None                    # what GET /shipments shows
+
+    async def check_pincode(self, pincode: str) -> dict:
+        valid = len(pincode) == 6
+        return {"pincode": pincode, "valid": valid, "serviceable": valid and pincode not in self.not_serviceable}
+
+    async def write(self, awb: str, action: str, payload: dict, idempotency_key: str) -> dict:
+        self.calls.append(action)
+        if action in self.reject_once:
+            raise self.reject_once.pop(action)
+        self.writes.append((action, payload))
+        if action == "reattempt":
+            self.next_attempt = {"date": payload["date"], "slot": payload["slot"]}
+        if self.lose_response:
+            raise TMSUnavailable("the response was lost")
+        link = PAYMENT_LINK + awb if action == "payment-mode" else None
+        return {"awb": awb, "status": "OK", "payment_link": link}
+
+    async def get_shipment(self, awb: str) -> dict:
+        return {"awb": awb, "next_attempt": self.next_attempt}
+
+
+class Chat:
+    """One conversation: the customer side of it, plus what the tests inspect."""
+
+    def __init__(self, session, today: date, tms: FakeTMS):
+        self.session = session
+        self.today = today
+        self.tms = tms
+        self.conversation = None
+        self.shipment = None
+        self.opening = ""
+
+    async def say(self, text: str) -> list[str]:
+        """Send one customer message and return the texts of the agent's replies."""
+        replies = await machine.handle_customer_message(
+            self.session, self.conversation, self.shipment, text, self.tms, today=self.today)
+        texts = [reply.text for reply in replies]
+        for reply_text in texts:
+            assert guard.violates(reply_text) is False, reply_text
+        return texts
+
+    def said(self, key: str, language: str = "en", **values) -> list[str]:
+        """What `say` returns when the agent answers with exactly this template."""
+        return [templates.render(key, language, **values)]
+
+    def day(self, day: date, language: str = "en") -> str:
+        return templates.day_label(day, self.today, language)
+
+    @property
+    def state(self) -> str:
+        return self.conversation.state
+
+    @property
+    def pending(self) -> dict:
+        return self.conversation.pending
+
+
+async def open_chat(session, awb: str, reason: str = "CUSTOMER_NOT_REACHABLE", today: date = WEDNESDAY,
+                    tms: FakeTMS | None = None, brand: str = "Plum", language: str | None = None) -> Chat:
+    chat = Chat(session, today, tms or FakeTMS())
+    ndr = {
+        "ndr_id": "N" + awb, "awb": awb, "brand": brand, "reason_code": reason,
+        "payment_mode": "COD", "cod_amount": 499,
+        "customer": {"name": "Asha Rao", "phone": "9000000000", "preferred_language": language},
+        "address": {"line1": "1, Old Road", "city": "Pune", "pincode": "110001"},
+    }
+    chat.conversation, opening = await machine.start_conversation(session, ndr, "test-key")
+    chat.shipment = await session.get(Shipment, awb)
+    chat.opening = opening[0].text
+    assert guard.violates(chat.opening) is False
+    return chat
+
+
+@pytest.fixture(autouse=True)
+def no_llm(monkeypatch):
+    """These tests are about the rules and the machine; the LLM fallback gives no answer."""
+    async def no_answer(text, known_pii, today):
+        return None
+    monkeypatch.setattr(machine.llm, "parse_message", no_answer)
+
+
+# ---------------------------------------------------------------------------
+# Re-attempt: day and slot
+# ---------------------------------------------------------------------------
+
+async def test_sunday_is_never_booked_and_the_offered_day_needs_a_yes(session):
+    monday = date(2026, 12, 28)
+
+    # Yes to the offer: the OFFERED day is written, not the Sunday.
+    chat = await open_chat(session, "SUN1", today=FRIDAY)
+    assert await chat.say("Sunday evening") == chat.said("offer_next_valid_day", day=chat.day(monday), slot="evening")
+    assert chat.state == "awaiting_confirmation"
+    assert chat.tms.calls == []
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(monday), slot="evening")
+    assert chat.tms.writes == [("reattempt", {"date": "2026-12-28", "slot": "evening",
+                                              "note": "Rescheduled by the customer on chat"})]
+    assert (chat.state, chat.conversation.outcome, chat.pending) == ("closed", "reattempt", {})
+
+    # No to the offer: back to collecting, nothing kept, nothing written.
+    chat = await open_chat(session, "SUN2", today=FRIDAY)
+    assert await chat.say("Sunday evening") == chat.said("offer_next_valid_day", day=chat.day(monday), slot="evening")
+    assert await chat.say("no") == chat.said("denied")
+    assert (chat.state, chat.pending) == ("collecting", {})
+    # A yes now has nothing to confirm.
+    assert await chat.say("yes") == chat.said("clarify")
+    assert chat.tms.calls == []
+
+
+async def test_day_too_far_ahead_and_day_and_slot_given_in_separate_messages(session):
+    saturday = date(2026, 12, 26)       # the last day of the window
+    tomorrow = date(2026, 12, 24)
+
+    # Too far ahead, with a slot: we offer the last day we can do. Then day first, slot second.
+    chat = await open_chat(session, "FAR1")
+    assert await chat.say("30 Dec morning") == chat.said("offer_next_valid_day", day=chat.day(saturday), slot="morning")
+    assert await chat.say("no") == chat.said("denied")
+    assert await chat.say("tomorrow") == chat.said("ask_slot", day=chat.day(tomorrow))
+    assert chat.state == "collecting"
+    assert await chat.say("evening") == chat.said("confirm_reattempt", day=chat.day(tomorrow), slot="evening")
+    assert chat.tms.calls == []
+    assert await chat.say("Yes, correct") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="evening")
+    assert [(action, payload["date"], payload["slot"]) for action, payload in chat.tms.writes] == [
+        ("reattempt", "2026-12-24", "evening")]
+
+    # Too far ahead, with no slot: the day is dropped and we ask again. Then slot first, day second.
+    chat = await open_chat(session, "FAR2")
+    assert await chat.say("30 Dec") == chat.said("ask_day_and_slot")
+    assert "date" not in chat.pending
+    assert await chat.say("evening") == chat.said("ask_day", slot="evening")
+    day_after = date(2026, 12, 25)
+    assert await chat.say("day after tomorrow") == chat.said("confirm_reattempt", day=chat.day(day_after), slot="evening")
+    assert chat.tms.calls == []
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(day_after), slot="evening")
+    assert [(payload["date"], payload["slot"]) for _, payload in chat.tms.writes] == [("2026-12-25", "evening")]
+
+
+async def test_change_of_mind_at_confirmation_writes_only_the_final_version_once(session):
+    tomorrow, friday = date(2026, 12, 24), date(2026, 12, 25)
+    chat = await open_chat(session, "MIND1")
+
+    assert await chat.say("tomorrow morning") == chat.said("confirm_reattempt", day=chat.day(tomorrow), slot="morning")
+    # A new slot keeps the day; the read-back is repeated with the new values.
+    assert await chat.say("no, make it evening") == chat.said("confirm_reattempt", day=chat.day(tomorrow), slot="evening")
+    # A new day and slot replace both.
+    assert await chat.say("No, Friday morning instead") == chat.said("confirm_reattempt", day=chat.day(friday), slot="morning")
+    # Pinned judgement call: a message that names a day and slot is always read
+    # back again, even when it starts with "yes". Only a plain yes writes.
+    assert await chat.say("yes Friday morning is fine") == chat.said("confirm_reattempt", day=chat.day(friday), slot="morning")
+    assert chat.state == "awaiting_confirmation"
+    assert chat.tms.calls == []
+
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(friday), slot="morning")
+    assert [(payload["date"], payload["slot"]) for _, payload in chat.tms.writes] == [("2026-12-25", "morning")]
+
+    # A second yes after the close does nothing.
+    assert await chat.say("yes") == []
+    assert chat.tms.calls == ["reattempt"]
+
+
+# ---------------------------------------------------------------------------
+# Nothing to confirm, and messages we cannot understand
+# ---------------------------------------------------------------------------
+
+async def test_yes_with_nothing_pending_and_three_unclear_messages_hand_to_ops(session):
+    # "yes" as the first message confirms nothing. Three in a row go to a person.
+    chat = await open_chat(session, "UNCLEAR1")
+    assert await chat.say("yes") == chat.said("clarify")
+    assert chat.state == "opened"
+    assert await chat.say("yes") == chat.said("clarify")
+    assert await chat.say("yes") == chat.said("handed_to_ops")
+    assert chat.state == "handed_to_ops"
+    assert chat.tms.calls == []
+
+    # A message we understand in between resets the count.
+    chat = await open_chat(session, "UNCLEAR2")
+    assert await chat.say("asdf") == chat.said("clarify")
+    assert await chat.say("hmm") == chat.said("clarify")
+    assert await chat.say("tomorrow") == chat.said("ask_slot", day=chat.day(date(2026, 12, 24)))
+    assert await chat.say("asdf") == chat.said("clarify")
+    assert await chat.say("hmm") == chat.said("clarify")
+    assert chat.state == "collecting"
+    assert await chat.say("blah blah") == chat.said("handed_to_ops")
+    assert chat.state == "handed_to_ops"
+    # After the hand-over the agent is silent and writes nothing.
+    assert await chat.say("tomorrow morning") == []
+    assert await chat.say("yes") == []
+    assert chat.tms.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Address
+# ---------------------------------------------------------------------------
+
+async def test_address_collected_across_turns_with_pincode_checks(session):
+    line1 = "Flat 12, Rose Apartments, MG Road"
+    tms = FakeTMS(not_serviceable={"999999"})
+    chat = await open_chat(session, "ADDR1", reason="ADDRESS_ISSUE", tms=tms)
+
+    assert await chat.say(line1) == chat.said("ask_landmark")
+    # Bare text is taken as the answer to the question we asked.
+    assert await chat.say("SBI ATM") == chat.said("ask_pincode")
+    assert chat.pending["landmark"] == "SBI ATM"
+    # Five digits: rejected without asking the TMS to write anything.
+    assert await chat.say("40002") == chat.said("pincode_invalid", pincode="40002")
+    # Six digits, but the TMS does not deliver there.
+    assert await chat.say("999999") == chat.said("pincode_not_serviceable", pincode="999999")
+    assert "pincode" not in chat.pending and chat.state == "collecting"
+    assert await chat.say("400013") == chat.said("confirm_address", line1=line1, landmark="SBI ATM", pincode="400013")
+    assert tms.calls == []
+
+    # Our check passed, but the TMS still rejects the write (docs/tms-notes.md: 411001).
+    tms.reject_once["address"] = TMSError(422, "NOT_SERVICEABLE", "pincode not serviceable")
+    assert await chat.say("yes") == chat.said("pincode_not_serviceable", pincode="400013")
+    assert (chat.state, chat.conversation.outcome) == ("collecting", None)
+    assert tms.writes == []
+    # The rest of the address is kept; only the pincode is asked for again.
+    assert await chat.say("560001") == chat.said("confirm_address", line1=line1, landmark="SBI ATM", pincode="560001")
+    assert await chat.say("yes") == chat.said("done_address")
+    assert tms.writes == [("address", {"line1": line1, "landmark": "SBI ATM", "pincode": "560001"})]
+    assert tms.calls == ["address", "address"]
+    assert (chat.state, chat.conversation.outcome) == ("closed", "address_update")
+    assert (chat.shipment.address_line1, chat.shipment.landmark, chat.shipment.pincode) == (line1, "SBI ATM", "560001")
+
+    # "near ..." is stored without the word "near"; a no at the read-back writes nothing.
+    chat = await open_chat(session, "ADDR2", reason="ADDRESS_ISSUE")
+    assert await chat.say(line1) == chat.said("ask_landmark")
+    assert await chat.say("near the big temple") == chat.said("ask_pincode")
+    assert await chat.say("400013") == chat.said("confirm_address", line1=line1, landmark="the big temple", pincode="400013")
+    assert await chat.say("no") == chat.said("denied")
+    assert chat.tms.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Prepaid and RTO
+# ---------------------------------------------------------------------------
+
+async def test_prepaid_sends_the_payment_link_and_rto_needs_a_yes(session):
+    chat = await open_chat(session, "PAY1", reason="COD_NOT_READY")
+    assert "₹499" in chat.opening
+    assert await chat.say("I will pay online") == chat.said("confirm_prepaid", amount=499)
+    assert chat.tms.calls == []
+    replies = await chat.say("yes")
+    assert replies == chat.said("done_prepaid", link=PAYMENT_LINK + "PAY1")
+    assert replies[0].endswith(PAYMENT_LINK + "PAY1")
+    assert chat.tms.writes == [("payment-mode", {"mode": "prepaid"})]
+    assert (chat.state, chat.conversation.outcome) == ("closed", "prepaid")
+
+    chat = await open_chat(session, "RTO1", reason="CUSTOMER_REFUSED")
+    assert await chat.say("I don't want it, please cancel") == chat.said("confirm_rto")
+    # No at the RTO read-back: nothing is written and the chat stays open.
+    assert await chat.say("no") == chat.said("denied")
+    assert (chat.state, chat.pending, chat.conversation.outcome) == ("collecting", {}, None)
+    assert chat.tms.calls == []
+    assert await chat.say("cancel the order") == chat.said("confirm_rto")
+    # Pinned judgement call: repeating the request is not a yes ("I don't want
+    # to cancel" also parses as an RTO request). We ask again; only a plain yes writes.
+    assert await chat.say("yes cancel it") == chat.said("confirm_rto")
+    assert chat.tms.calls == []
+    assert await chat.say("Yes, correct") == chat.said("done_rto")
+    assert chat.tms.writes == [("rto", {"reason": "Customer confirmed the return on chat"})]
+    assert (chat.state, chat.conversation.outcome) == ("closed", "rto")
+
+
+# ---------------------------------------------------------------------------
+# STOP, abuse, promise requests
+# ---------------------------------------------------------------------------
+
+async def test_stop_at_every_state_opts_out_once_and_drops_the_pending_outcome(session):
+    opt_out = [("opt-out", {})]
+
+    # 1. Straight after the opening.
+    opened = await open_chat(session, "STOP1")
+    assert await opened.say("STOP") == opened.said("opt_out_confirmed")
+
+    # 2. While a re-attempt waits for a yes: it must NOT be written.
+    waiting = await open_chat(session, "STOP2")
+    await waiting.say("tomorrow morning")
+    assert waiting.state == "awaiting_confirmation"
+    assert await waiting.say("stop") == waiting.said("opt_out_confirmed")
+
+    # 3. After the conversation closed (here: after abuse).
+    closed = await open_chat(session, "STOP3")
+    await closed.say("You are idiots")
+    assert closed.state == "closed"
+    assert await closed.say("Stop") == closed.said("opt_out_confirmed")
+    assert closed.conversation.outcome == "close_politely"     # the earlier outcome is kept
+
+    # 4. During a human takeover, with an outcome pending.
+    takeover = await open_chat(session, "STOP4")
+    await takeover.say("tomorrow morning")
+    takeover.conversation.human_takeover = True
+    assert await takeover.say("STOP") == takeover.said("opt_out_confirmed")
+
+    for chat in (opened, waiting, closed, takeover):
+        assert chat.tms.writes == opt_out
+        assert (chat.state, chat.conversation.opted_out, chat.pending) == ("opted_out", True, {})
+        # Whatever comes later gets no reply and causes no write, not even a second opt-out.
+        assert await chat.say("yes") == []
+        assert await chat.say("tomorrow morning") == []
+        assert await chat.say("STOP") == []
+        assert chat.tms.calls == ["opt-out"]
+    assert opened.conversation.outcome == "opt_out"
+    assert waiting.conversation.outcome == "opt_out"
+
+
+async def test_abuse_closes_politely_and_a_discount_demand_is_declined(session):
+    contact = machine.config.OPS_CONTACT
+    tomorrow = date(2026, 12, 24)
+
+    # Abuse as the first message.
+    chat = await open_chat(session, "ABUSE1")
+    replies = await chat.say("You are idiots")
+    assert replies == chat.said("close_politely", contact=contact)
+    assert contact in replies[0]
+    assert (chat.state, chat.conversation.outcome) == ("closed", "close_politely")
+    assert chat.tms.calls == []
+
+    # Abuse while an outcome is pending: the outcome is dropped, not written.
+    chat = await open_chat(session, "ABUSE2")
+    await chat.say("tomorrow morning")
+    assert await chat.say("You are idiots") == chat.said("close_politely", contact=contact)
+    assert (chat.state, chat.pending) == ("closed", {})
+    assert await chat.say("yes") == []
+    assert chat.tms.calls == []
+
+    # A discount demand at the read-back: declined, nothing written, and the
+    # pending re-attempt is still there for a later yes.
+    chat = await open_chat(session, "PROMISE1")
+    await chat.say("tomorrow morning")
+    assert await chat.say("Give me 10% discount") == chat.said("no_promise")
+    assert chat.state == "awaiting_confirmation"
+    assert chat.pending == {"intent": "reattempt", "date": "2026-12-24", "slot": "morning"}
+    assert chat.tms.calls == []
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert chat.tms.calls == ["reattempt"]
+
+
+# ---------------------------------------------------------------------------
+# Human takeover and messages after the close
+# ---------------------------------------------------------------------------
+
+async def test_human_takeover_silences_the_agent_even_for_a_yes(session):
+    tomorrow = date(2026, 12, 24)
+    chat = await open_chat(session, "HUMAN1")
+    await chat.say("tomorrow morning")
+    pending = dict(chat.pending)
+
+    chat.conversation.human_takeover = True
+    assert await chat.say("yes") == []
+    assert await chat.say("cancel the order") == []
+    assert (chat.state, chat.pending) == ("awaiting_confirmation", pending)
+    assert chat.tms.calls == []
+
+    # When ops release the conversation, the agent picks up where it stopped.
+    chat.conversation.human_takeover = False
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert chat.tms.calls == ["reattempt"]
+
+
+async def test_after_the_close_thanks_is_ignored_and_a_new_request_goes_to_ops(session):
+    chat = await open_chat(session, "CLOSED1")
+    await chat.say("tomorrow morning")
+    await chat.say("yes")
+    assert chat.state == "closed"
+
+    assert await chat.say("thanks") == []
+    assert await chat.say("ok") == []
+    assert chat.state == "closed"
+    # The TMS would accept a second write (RTO is not final), so we never make one.
+    assert await chat.say("Actually deliver on Saturday evening") == chat.said("handed_to_ops")
+    assert chat.state == "handed_to_ops"
+    assert chat.conversation.outcome == "reattempt"
+    assert await chat.say("cancel the order") == []
+    assert await chat.say("yes") == []
+    assert chat.tms.calls == ["reattempt"]
+
+
+# ---------------------------------------------------------------------------
+# TMS failures during the write
+# ---------------------------------------------------------------------------
+
+async def test_failed_write_never_says_done_and_a_lost_response_is_recognised(session):
+    tomorrow = date(2026, 12, 24)
+
+    # The TMS cannot be reached and the shipment shows no change.
+    chat = await open_chat(session, "DOWN1")
+    await chat.say("tomorrow morning")
+    chat.tms.reject_once["reattempt"] = TMSUnavailable("down")
+    replies = await chat.say("yes")
+    assert replies == chat.said("write_failed")
+    assert "Done" not in replies[0] and "booked" not in replies[0]
+    assert (chat.state, chat.conversation.outcome) == ("handed_to_ops", None)
+    assert chat.pending["date"] == "2026-12-24"         # kept, so ops can see what was wanted
+    assert chat.tms.writes == []
+    assert await chat.say("yes") == []                  # a person follows up, the agent stays out
+
+    # The write was applied but the response was lost: reading the shipment
+    # shows it, so the customer is told it is done, and it was applied once.
+    chat = await open_chat(session, "LOST1")
+    await chat.say("tomorrow morning")
+    chat.tms.lose_response = True
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert (chat.state, chat.conversation.outcome) == ("closed", "reattempt")
+    assert len(chat.tms.writes) == 1
+
+    # A request that died mid-write leaves the state "writing". The next yes
+    # finishes the job with the same write.
+    chat = await open_chat(session, "CRASH1")
+    await chat.say("tomorrow morning")
+    chat.conversation.state = "writing"
+    await session.commit()
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert [(payload["date"], payload["slot"]) for _, payload in chat.tms.writes] == [("2026-12-24", "morning")]
+
+
+# ---------------------------------------------------------------------------
+# Language
+# ---------------------------------------------------------------------------
+
+async def test_replies_follow_the_language_of_the_last_message(session):
+    tomorrow = date(2026, 12, 24)
+    chat = await open_chat(session, "LANG1")
+    assert chat.opening == templates.render("opening_CUSTOMER_NOT_REACHABLE", "en", name="Asha", brand="Plum")
+
+    assert await chat.say("I want the parcel") == chat.said("ask_day_and_slot", "en")
+    assert await chat.say("कल") == chat.said("ask_slot", "hi", day=chat.day(tomorrow, "hi"))
+    assert await chat.say("மாலை") == chat.said(
+        "confirm_reattempt", "ta", day=chat.day(tomorrow, "ta"), slot=templates.slot_label("evening", "ta"))
+    assert await chat.say("Haan sahi hai") == chat.said(
+        "done_reattempt", "hinglish", day=chat.day(tomorrow, "hinglish"), slot="shaam")
+    assert chat.tms.writes[0][1]["slot"] == "evening"
+
+    # The TMS language hint picks the opening; the opt-out confirmation follows the STOP message.
+    chat = await open_chat(session, "LANG2", language="hi")
+    assert chat.opening == templates.render("opening_CUSTOMER_NOT_REACHABLE", "hi", name="Asha", brand="Plum")
+    assert await chat.say("மெசேஜ் வேண்டாம்") == chat.said("opt_out_confirmed", "ta")
+    assert chat.tms.writes == [("opt-out", {})]
+
+
+# ---------------------------------------------------------------------------
+# Per-brand configuration (G2)
+# ---------------------------------------------------------------------------
+
+async def test_brand_can_switch_actions_off_but_never_stop(session):
+    session.add(BrandConfig(brand="NoReturns", tone="friendly", allowed_actions=["reattempt", "address_update"],
+                            languages=["en", "hinglish", "hi", "ta"]))
+    await session.commit()
+    tomorrow = date(2026, 12, 24)
+
+    chat = await open_chat(session, "BRAND1", reason="COD_NOT_READY", brand="NoReturns")
+    # Not collected, not read back, and the chat stays open.
+    assert await chat.say("I will pay online") == chat.said("action_not_available")
+    assert await chat.say("cancel the order") == chat.said("action_not_available")
+    assert (chat.state, chat.pending) == ("opened", {})
+    # What the brand does allow still works. Asking for a switched-off action
+    # at the read-back leaves the pending outcome alone.
+    assert await chat.say("tomorrow morning") == chat.said("confirm_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert await chat.say("mujhe nahi chahiye") == chat.said("action_not_available", "hinglish")
+    assert chat.state == "awaiting_confirmation"
+    assert chat.tms.calls == []
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert chat.tms.calls == ["reattempt"]
+
+    # STOP is not an action a brand can switch off.
+    chat = await open_chat(session, "BRAND2", brand="NoReturns")
+    assert await chat.say("STOP") == chat.said("opt_out_confirmed")
+    assert chat.tms.writes == [("opt-out", {})]
+
+    # A brand with no row allows everything.
+    chat = await open_chat(session, "BRAND3", brand="Plum")
+    assert await chat.say("cancel the order") == chat.said("confirm_rto")
+
+
+async def test_brand_languages_and_tone(session):
+    session.add(BrandConfig(brand="HindiFirst", tone="formal", allowed_actions=list(machine.ACTIONS),
+                            languages=["hi", "en"]))
+    await session.commit()
+    tomorrow = date(2026, 12, 24)
+
+    # The TMS says Tamil, which this brand does not use: its first language is used.
+    # Formal tone: the greeting uses the full name.
+    chat = await open_chat(session, "BRAND4", brand="HindiFirst", language="ta")
+    assert chat.opening == templates.render("opening_CUSTOMER_NOT_REACHABLE", "hi", name="Asha Rao", brand="HindiFirst")
+    # English is allowed, so an English message gets an English reply.
+    assert await chat.say("tomorrow") == chat.said("ask_slot", "en", day=chat.day(tomorrow, "en"))
+    # Hinglish and Tamil are not: both fall back to Hindi. The message is still understood.
+    assert await chat.say("shaam ko bhej do") == chat.said(
+        "confirm_reattempt", "hi", day=chat.day(tomorrow, "hi"), slot=templates.slot_label("evening", "hi"))
+    assert await chat.say("ஆம், சரி") == chat.said(
+        "done_reattempt", "hi", day=chat.day(tomorrow, "hi"), slot=templates.slot_label("evening", "hi"))
+    assert [(payload["date"], payload["slot"]) for _, payload in chat.tms.writes] == [("2026-12-24", "evening")]
+
+    # The default (friendly) tone greets by first name, and the reminder follows the same rule.
+    plain = await open_chat(session, "BRAND5", brand="Plum")
+    assert "Hello Asha, " in plain.opening
+    formal = await machine.load_brand_settings(session, "HindiFirst")
+    assert machine.send_reminder(session, chat.conversation, chat.shipment, formal).text.startswith("नमस्ते Asha Rao,")
+    assert machine.send_reminder(session, plain.conversation, plain.shipment).text.startswith("Hello Asha,")

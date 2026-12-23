@@ -83,6 +83,7 @@ Keys and their `{placeholders}`:
 | `redirect` | | off-topic: steer back to the delivery, restate the options |
 | `no_promise` | | cannot change price or terms; offer re-attempt or return. Must NOT contain any promise word (see guard) |
 | `clarify` | | did not understand; list what we can do |
+| `action_not_available` | | the brand does not allow the action the customer asked for (brand_config); names no alternatives |
 | `reminder` | name, brand | the one reminder after silence |
 | `handed_to_ops` | | a team member will take over |
 | `write_failed` | | could not update right now; our team will follow up |
