@@ -1,4 +1,7 @@
 """Async database engine and session factory."""
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -9,5 +12,41 @@ class Base(DeclarativeBase):
     pass
 
 
-engine = create_async_engine(config.DATABASE_URL) if config.DATABASE_URL else None
+def asyncpg_url(url: str) -> str:
+    """Turn any Postgres URL into one the asyncpg driver accepts.
+
+    Neon hands out `postgresql://...?sslmode=require&channel_binding=require`.
+    asyncpg does not know those query parameters, so we drop the query string
+    and ask for SSL in connect_args instead (see make_engine).
+    """
+    parts = urlsplit(url)
+    return urlunsplit(("postgresql+asyncpg", parts.netloc, parts.path, "", ""))
+
+
+def make_engine(url: str, poolclass=None, **connect_args):
+    """Create the engine. Local Docker Postgres has no SSL; hosted Postgres needs it."""
+    is_local = "@localhost" in url or "@127.0.0.1" in url
+    if not is_local:
+        connect_args.setdefault("ssl", "require")
+    # Neon's pooled endpoint is PgBouncer, which cannot share prepared statements
+    # between connections. Turn the statement cache off and give each one a unique name.
+    connect_args.setdefault("statement_cache_size", 0)
+    connect_args.setdefault("prepared_statement_name_func", lambda: f"__asyncpg_{uuid4()}__")
+    if poolclass is not None:          # tests pass NullPool: no connection reuse
+        return create_async_engine(asyncpg_url(url), connect_args=connect_args, poolclass=poolclass)
+    return create_async_engine(
+        asyncpg_url(url),
+        connect_args=connect_args,
+        pool_pre_ping=True,     # Neon sleeps when idle; check a connection before using it
+        pool_recycle=300,
+    )
+
+
+engine = make_engine(config.DATABASE_URL) if config.DATABASE_URL else None
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False) if engine else None
+
+
+async def get_session():
+    """FastAPI dependency: one session per request."""
+    async with SessionLocal() as session:
+        yield session

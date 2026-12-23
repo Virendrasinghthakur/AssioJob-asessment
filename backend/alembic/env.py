@@ -1,21 +1,13 @@
 """Alembic environment (async). The database URL comes from DATABASE_URL."""
 import asyncio
-import os
 
 from alembic import context
-from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.db import Base
+from app import config
+from app.db import Base, make_engine
 import app.models  # noqa: F401  (registers tables on Base.metadata)
 
 target_metadata = Base.metadata
-url = os.environ["DATABASE_URL"]
-
-
-def run_migrations_offline() -> None:
-    context.configure(url=url, target_metadata=target_metadata, literal_binds=True)
-    with context.begin_transaction():
-        context.run_migrations()
 
 
 def _run(connection) -> None:
@@ -25,13 +17,12 @@ def _run(connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    engine = create_async_engine(url)
+    # Schema changes go over Neon's direct connection, not the "-pooler" one:
+    # a dropped pooled connection once left a migration stuck holding locks.
+    engine = make_engine(config.DATABASE_URL.replace("-pooler", ""))
     async with engine.connect() as connection:
         await connection.run_sync(_run)
     await engine.dispose()
 
 
-if context.is_offline_mode():
-    run_migrations_offline()
-else:
-    asyncio.run(run_migrations_online())
+asyncio.run(run_migrations_online())

@@ -1,0 +1,48 @@
+"""Shared test fixtures.
+
+Database tests run against DATABASE_URL but inside their own Postgres schema
+(`ndr_test`), so they never touch the real tables in `public`.
+"""
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.pool import NullPool
+
+from app import config, models  # noqa: F401  (models registers the tables)
+from app.db import Base, make_engine
+
+TEST_SCHEMA = "ndr_test"
+_tables_ready = False
+
+
+@pytest.fixture
+async def session_factory():
+    """A session factory bound to the test schema. Tables are emptied after each test."""
+    global _tables_ready
+    if not config.DATABASE_URL:
+        pytest.skip("DATABASE_URL is not set")
+
+    # schema_translate_map makes SQLAlchemy write "ndr_test.shipments" wherever a
+    # model says "shipments". NullPool: each test opens its own connection.
+    engine = make_engine(config.DATABASE_URL.replace("-pooler", ""), poolclass=NullPool)
+    engine = engine.execution_options(schema_translate_map={None: TEST_SCHEMA})
+
+    if not _tables_ready:
+        async with engine.begin() as conn:
+            await conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {TEST_SCHEMA}"))
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        _tables_ready = True
+
+    yield async_sessionmaker(engine, expire_on_commit=False)
+
+    async with engine.begin() as conn:
+        tables = ", ".join(f"{TEST_SCHEMA}.{table.name}" for table in Base.metadata.sorted_tables)
+        await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    await engine.dispose()
+
+
+@pytest.fixture
+async def session(session_factory):
+    async with session_factory() as s:
+        yield s
