@@ -241,6 +241,32 @@ def _to_parsed(raw_answer: str, mapping: dict, original_text: str) -> Parsed | N
     )
 
 
+# Words that suggest the customer is typing a NEW address. pii.mask_text hides the
+# address we already know, phone numbers and long numbers, but it cannot recognise
+# a street name it has never seen. The client's rule is "no addresses in third-party
+# AI logs", so such a message is never sent to the LLM: the customer gets a
+# clarifying question instead, and the rules pick the address up on the next turn.
+ADDRESS_WORDS = (
+    "flat", "house no", "h.no", "hno", "plot", "door no", "floor", "road", "street", "lane", "gali", "galli",
+    "nagar", "colony", "sector", "apartment", "apartments", "society", "building", "tower", "block",
+    "park", "chowk", "marg", "mohalla", "cross", "main",
+    "मकान", "गली", "नगर", "कॉलोनी", "सेक्टर", "फ्लैट", "रोड", "मोहल्ला", "चौक",
+    "தெரு", "நகர்", "சாலை", "பிளாட்", "காலனி",
+)
+ADDRESS_WORD_PATTERN = re.compile(
+    "|".join(rf"(?<![a-z]){re.escape(word)}(?![a-z])" for word in ADDRESS_WORDS), re.IGNORECASE)
+
+
+def may_contain_address(masked_text: str) -> bool:
+    """True if the masked text still has an address word in it.
+
+    This is a coarse filter, not a guarantee: a bare locality name with none of
+    these words would still pass. The README lists that as a known limit.
+    """
+    without_placeholders = re.sub(r"\[[A-Z]+(_\d+)?\]", " ", masked_text)
+    return ADDRESS_WORD_PATTERN.search(without_placeholders) is not None
+
+
 async def parse_message(text: str, known_pii: dict, today: date) -> Parsed | None:
     """Ask the LLM what the customer meant. None means "no answer". Never raises."""
     if not config.GOOGLE_API_KEY:
@@ -249,6 +275,8 @@ async def parse_message(text: str, known_pii: dict, today: date) -> Parsed | Non
     try:
         known = {key: value for key, value in (known_pii or {}).items() if value is not None}
         masked_text, mapping = pii.mask_text(text, known)
+        if may_contain_address(masked_text):
+            return None
 
         # wait_for stops waiting after TIMEOUT_SECONDS and cancels the call.
         raw_answer = await asyncio.wait_for(

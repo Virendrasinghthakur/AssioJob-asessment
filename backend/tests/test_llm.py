@@ -151,11 +151,11 @@ async def test_placeholders_in_the_answer_are_unmasked(use_fake):
 
 
 async def test_address_text_the_customer_wrote_is_kept(use_fake):
-    use_fake(answer=answer(intent="address_update", line1="3rd floor, same building"))
+    use_fake(answer=answer(intent="address_update", line1="my uncle's shop"))
 
-    parsed = await llm.parse_message("send it to 3rd floor,  same building please", KNOWN, TODAY)
+    parsed = await llm.parse_message("send it to my  uncle's shop please", KNOWN, TODAY)
 
-    assert parsed.line1 == "3rd floor, same building"
+    assert parsed.line1 == "my uncle's shop"
 
 
 async def test_extra_fields_in_the_answer_are_ignored(use_fake):
@@ -264,3 +264,28 @@ async def test_bad_answer_log_does_not_contain_the_customer_text(use_fake, caplo
 
     assert "LLM fallback failed" in caplog.text
     assert "zebra" not in caplog.text
+
+
+# ---- messages that may hold a new address never reach the LLM ---------------------
+
+@pytest.mark.parametrize("text", [
+    "send it to my office, Prestige Tech Park, Kadubeesanahalli",
+    "new place is plot 44, 4th cross",
+    "mera ghar gali ke andar hai",
+    "मेरा नया मकान स्टेशन के पास है",
+    "புது வீடு கோவில் தெரு பக்கம்",
+    "send it to 3rd floor, same building please",
+])
+def test_possible_address_is_detected(text):
+    assert llm.may_contain_address(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "I am out of station till Monday",
+    "kab aayega mera parcel",
+    "my wife will take it, [NAME] is her name",
+    "pincode is [PINCODE_1]",
+    "come after 6, I am at [ADDRESS] near [LANDMARK]",
+])
+def test_ordinary_messages_are_not_treated_as_addresses(text):
+    assert llm.may_contain_address(text) is False
