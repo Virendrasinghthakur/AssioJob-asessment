@@ -20,13 +20,15 @@ in the repo root.
 | 7. LLM fallback, brand config, cost metric | Done, committed |
 | 8. Docs and submission | Discovery note done. README is still the scaffold stub |
 
-Last commit when this file was written: `28c88e8`.
+Last code commit when this file was written: `28c88e8`.
 
 ## In flight when this was written
 
 A subagent was hardening the rule parser. Its changes are **uncommitted** in:
 - `backend/app/agent/rules.py`
 - `backend/tests/test_rules.py`
+
+The full brief and resume steps are in `docs/parser-hardening-task.md`. In short:
 
 A new session cannot resume that agent. To pick up:
 1. Run `git status` and `git diff --stat`. If those two files are modified, the agent's work is there,
