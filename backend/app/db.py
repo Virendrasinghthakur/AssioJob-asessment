@@ -23,7 +23,7 @@ def asyncpg_url(url: str) -> str:
     return urlunsplit(("postgresql+asyncpg", parts.netloc, parts.path, "", ""))
 
 
-def make_engine(url: str, poolclass=None, **connect_args):
+def make_engine(url: str, poolclass=None, pool_size: int = 5, max_overflow: int = 10, **connect_args):
     """Create the engine. Local Docker Postgres has no SSL; hosted Postgres needs it."""
     is_local = "@localhost" in url or "@127.0.0.1" in url
     if not is_local:
@@ -39,6 +39,8 @@ def make_engine(url: str, poolclass=None, **connect_args):
         connect_args=connect_args,
         pool_pre_ping=True,     # Neon sleeps when idle; check a connection before using it
         pool_recycle=300,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
     )
 
 
