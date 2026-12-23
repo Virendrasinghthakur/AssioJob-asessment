@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app import config
 from app.api import webhook
-from app.models import Conversation
+from app.models import Conversation, Shipment
 from app.tms.client import TMSClient
 from app.tms.limiter import RateLimiter
 
@@ -60,10 +60,13 @@ def ndr_event(awb: str) -> dict:
 
 @respx.mock
 async def test_every_accepted_payload_shape_starts_one_conversation(session_factory, fake_tms, caplog):
-    # W5 arrives as a bare notification, so the full event is read from the TMS.
-    fetch = respx.get(f"{BASE}/v1/ndr").respond(200, json={"data": [ndr_event("W5")], "next_page": None})
+    # Whatever the body holds, the event itself is always read from the TMS by AWB.
+    def tms_ndr(request):
+        return httpx.Response(200, json={"data": [ndr_event(request.url.params["awb"])], "next_page": None})
+
+    fetch = respx.get(f"{BASE}/v1/ndr").mock(side_effect=tms_ndr)
     payloads = [
-        ndr_event("W1"),                                           # the NDR itself
+        {**ndr_event("W1"), "customer": {"name": "Forged Name", "phone": "9999999999"}},   # the NDR itself
         {"event": "ndr.created", "data": ndr_event("W2")},
         {"type": "ndr.created", "ndr": ndr_event("W3")},
         {"payload": ndr_event("W4")},
@@ -79,11 +82,12 @@ async def test_every_accepted_payload_shape_starts_one_conversation(session_fact
         resp = await http.post("/api/webhook/ndr", json=payloads[1])
         assert (resp.status_code, resp.json()) == (200, {"received": True, "started": False})
 
-    assert fetch.call_count == 1
-    assert fetch.calls[0].request.url.params["awb"] == "W5"
+    assert fetch.call_count == 6                # one TMS read per request
     async with session_factory() as session:
         awbs = sorted(await session.scalars(select(Conversation.awb)))
+        names = set(await session.scalars(select(Shipment.customer_name)))
     assert awbs == ["W1", "W2", "W3", "W4", "W5"]
+    assert names == {"Asha Rao"}                # customer data in the request body was ignored
 
     # The log shows the shape of the payload but none of its values.
     assert "['data', 'event']" in caplog.text

@@ -25,7 +25,8 @@ export function SimulateNdr({ onCreated }: { onCreated: (conversationId: string)
         ))}
       </select>
       <select aria-label="Customer language" className={SELECT} value={language} onChange={(e) => setLanguage(e.target.value as Language)}>
-        {LANGUAGES.map((code) => (
+        {/* The TMS has no "hinglish" preference; customers simply reply in it. */}
+        {LANGUAGES.filter((code) => code !== "hinglish").map((code) => (
           <option key={code} value={code}>{languageLabel(code)}</option>
         ))}
       </select>

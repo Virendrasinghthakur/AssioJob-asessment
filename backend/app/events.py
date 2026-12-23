@@ -35,7 +35,7 @@ def publish(channel: str, event: str, data: dict) -> None:
 
 def message_dict(message) -> dict:
     """The `Message` shape of the HTTP API (docs/contracts.md)."""
-    return {"id": message.id, "sender": message.sender, "text": message.text,
+    return {"id": str(message.id), "sender": message.sender, "text": message.text,
             "created_at": message.created_at.isoformat()}
 
 

@@ -195,7 +195,7 @@ def _timeline_dict(event: TimelineEvent) -> dict:
     # Details are stored masked already; masking again costs nothing and
     # protects the console if some writer ever forgets.
     return {
-        "id": event.id,
+        "id": str(event.id),
         "type": event.type,
         "detail": pii.safe_detail(event.detail or {}),
         "created_at": event.created_at.isoformat(),
@@ -206,7 +206,7 @@ def _tms_write_dict(write: TmsWrite) -> dict:
     # `response` (the raw TMS answer) is left out on purpose: it repeats the
     # customer's details and the console has no use for it.
     return {
-        "id": write.id,
+        "id": str(write.id),
         "action": write.action,
         "status": write.status,
         "payload": write.payload,

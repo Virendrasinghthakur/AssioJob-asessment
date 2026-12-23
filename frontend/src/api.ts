@@ -224,7 +224,7 @@ export function getChat(conversationId: string): Promise<ChatView> {
 }
 
 /** Sends one customer message and returns the agent's new replies. */
-export function sendChatMessage(conversationId: string, text: string): Promise<{ messages: Message[] }> {
+export function sendChatMessage(conversationId: string, text: string): Promise<{ messages: Message[]; state?: ConversationState }> {
   if (IS_MOCK) return mock.sendChatMessage(conversationId, text);
   return request("POST", `/api/chat/${conversationId}/messages`, { text });
 }

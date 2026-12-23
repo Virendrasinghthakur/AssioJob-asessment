@@ -72,11 +72,12 @@ async def _ingest(session_factory, ndr: dict) -> bool:
     """Start the conversation. Any failure means False: the poller will catch up."""
     awb = ndr["awb"]
     try:
-        if not isinstance(ndr.get("customer"), dict):
-            # Only a notification ("this AWB has an NDR"): read the full event.
-            ndr = await _fetch_ndr(awb)
-            if ndr is None:
-                return False
+        # The endpoint has no authentication, so we take only the AWB from the
+        # request and read the event itself from the TMS. A forged request can
+        # then at worst make us look up a real AWB a little earlier.
+        ndr = await _fetch_ndr(awb)
+        if ndr is None:
+            return False
         return await jobs.ingest_ndr(session_factory, ndr, config.TMS_API_KEY)
     except Exception as exc:
         # Type only: a database error message can contain the row (PII).

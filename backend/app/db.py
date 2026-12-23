@@ -37,6 +37,7 @@ def make_engine(url: str, poolclass=None, pool_size: int = 5, max_overflow: int 
     return create_async_engine(
         asyncpg_url(url),
         connect_args=connect_args,
+        hide_parameters=True,   # keep row values (PII) out of error messages and logs
         pool_pre_ping=True,     # Neon sleeps when idle; check a connection before using it
         pool_recycle=300,
         pool_size=pool_size,
