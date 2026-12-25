@@ -1,16 +1,247 @@
 # Dellivery NDR Rescue
 
-AI agent that rescues failed cash-on-delivery orders. See CLAUDE.md for the full brief.
+An agent that rescues failed cash-on-delivery parcels. When a delivery attempt fails (an NDR,
+non-delivery report), it messages the customer on a web chat in their language, collects a fix,
+reads it back, and writes it to Dellivery's transport system (TMS) exactly once. The NDR desk
+watches everything on a console and can take over any chat.
+
+Built solo for India AI Open, Round 2 (Forward Deployed Engineer build).
+
+- Live: not deployed yet (see [Deployment](#deployment))
+- Discovery note: [docs/discovery.md](docs/discovery.md)
+- What the TMS sandbox really does: [docs/tms-notes.md](docs/tms-notes.md)
+- Decisions and phases: [docs/plan.md](docs/plan.md). Module and HTTP contracts: [docs/contracts.md](docs/contracts.md)
+
+## Architecture
+
+```mermaid
+flowchart LR
+    TMS[(Dellivery TMS)]
+    subgraph Backend [FastAPI backend, one process]
+        JOBS[jobs.py<br/>poller, reminder, hand-over]
+        HOOK[api/webhook.py]
+        MACHINE[agent/machine.py<br/>state machine]
+        RULES[agent/rules.py]
+        LLM[agent/llm.py<br/>Gemini, fallback only]
+        WB[tms/writeback.py<br/>outbox]
+        CLIENT[tms/client.py<br/>limiter, retries]
+        API[api/chat.py, ops.py, eval.py]
+    end
+    DB[(Postgres)]
+    CHAT[Customer web chat]
+    OPS[Ops console]
+
+    TMS -- "GET /v1/ndr (poll)" --> JOBS
+    TMS -- "ndr.created" --> HOOK
+    JOBS --> MACHINE
+    HOOK --> MACHINE
+    CHAT <--> API
+    OPS <--> API
+    API --> MACHINE
+    MACHINE --> RULES
+    MACHINE -. "only if rules say unclear" .-> LLM
+    MACHINE --> WB --> CLIENT --> TMS
+    MACHINE <--> DB
+    WB <--> DB
+```
+
+| Path | Job |
+|---|---|
+| `backend/app/tms/` | `limiter.py` (rate limit), `client.py` (retries, 429, pagination), `writeback.py` (idempotent writes) |
+| `backend/app/agent/` | `rules.py` (parser), `language.py`, `dates.py`, `llm.py` (fallback), `templates.py` (all customer text), `machine.py` (the only place that decides replies and writes) |
+| `backend/app/safety/` | `pii.py` (masking), `guard.py` (no money promises) |
+| `backend/app/api/` | `eval.py` (grader hooks), `chat.py`, `ops.py`, `webhook.py` |
+| `backend/app/jobs.py` | poller, one reminder, hand-over to the desk; APScheduler inside the web process |
+| `frontend/src/` | `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx` (React, Vite, TanStack Query, Tailwind, SSE) |
+| `eval/run_samples.py` | plays the 300 sample conversations and scores the outcomes |
+
+## How one customer message is handled
+
+`machine.handle_customer_message` runs the same steps every time:
+
+1. **Opted out?** Then nothing is stored as a reply and nothing is sent, ever.
+2. **Language.** `language.detect` picks `en`, `hinglish`, `hi` or `ta` from the script and vocabulary
+   of this message. The reply uses that language (if the brand allows it).
+3. **STOP.** Checked before any other logic, even during a human takeover. It calls `/opt-out`
+   without asking for confirmation, sends one confirmation, and closes the chat for good.
+4. **Rules.** `rules.parse` turns the text into `Parsed(intent, day_offset, slot, line1, landmark, pincode)`.
+5. **LLM fallback, only when the rules say `unclear`.** The text is masked first (`pii.mask_text`).
+   Gemini must answer with a fixed JSON schema; code then checks every field, and keeps an address
+   field only if the customer literally typed it. A message that may contain a new address is never
+   sent. Any failure or timeout gives a templated clarifying question, never a guess.
+6. **State machine.** Validates the result (date within today + 3 days and not a Sunday, in IST;
+   6-digit pincode that `/v1/pincodes` says is serviceable; address needs line, landmark and
+   pincode), then moves `opened → collecting → awaiting_confirmation → writing → closed`.
+7. **Read-back.** Every outcome is read back and needs a plain yes before a write. A Sunday or
+   out-of-range day gets the nearest valid day offered instead, and still needs the yes.
+8. **Templates and guard.** Every customer-facing sentence comes from `templates.py` (four languages).
+   `guard.check_outgoing` runs on each one before it is stored. The LLM never writes to a customer
+   and never decides a write.
+
+Outcomes: `reattempt`, `address_update`, `prepaid`, `rto` (one TMS write each, then close), `opt_out`
+(one write, no confirmation question), and four with no write: `close_politely` (abuse), `redirect`
+(off-topic), `no_promise` (asked for a discount or refund), `no_reply` (one reminder, then the desk).
+Three messages in a row that nobody understands also go to the desk.
+
+## TMS client
+
+- One client and one limiter per API key (`get_client(api_key)`); the eval hooks bring their own key.
+- Limiter: at most 25 requests in any rolling 60 seconds. The sandbox allows 30 per fixed minute and
+  counts failed requests too, so a rolling 25 can never cross it.
+- 5xx, timeouts and connection errors: up to 5 tries, exponential backoff with jitter.
+- 429: wait for `Retry-After` (the limiter blocks every caller on that key), then try again.
+- Other 4xx: never retried; raised with the TMS error code so the state machine can react
+  (`BAD_DATE`, `NOT_SERVICEABLE`, `OPTED_OUT` ...).
+- `iter_ndr` follows `next_page` until it is null.
+
+## Writing to the TMS exactly once
+
+The TMS can apply a write and lose the response. `writeback.execute_write`:
+
+1. Builds the key `sha256(awb | action | canonical JSON payload | conversation id)`. The payload is
+   part of the key because the TMS looks at the key alone and would silently replay an old response
+   for a new payload. The conversation id is part of it so that a later conversation for the same
+   AWB (also under another TMS key) really writes, while a retry inside one conversation does not.
+2. Saves a `pending` row in `tms_writes` and commits **before** calling the TMS.
+3. POSTs with `Idempotency-Key`; every retry reuses the same key.
+4. If all tries fail, reads the shipment and compares it with what was wanted. Applied means `done`.
+5. A `done` row is never sent again. Each try adds a masked `timeline_events` row.
+
+A failed write never tells the customer it worked: the chat goes to the desk with a "we will follow
+up" message. A closed conversation never writes again; a later message from the customer goes to the desk.
+
+## Safety
+
+- **PII.** Names, phones, addresses and pincodes live only in our Postgres. Before an LLM call, known
+  values, phone numbers, emails and any number of 5+ digits become placeholders such as `[PHONE]`.
+  Logs carry AWBs, counts and error types only; SQL parameters are hidden; timeline details are masked;
+  the console shows phone numbers as `******1521`.
+- **No promises.** The guard blocks refund, discount, cashback, free delivery, coupon, offer and
+  compensation wording in all four languages. It also applies to messages typed by desk staff.
+- **Opt-out.** STOP in any case, with spaces or punctuation around it. Honoured locally even if the
+  TMS call fails; reminders, hand-overs and ops messages all skip opted-out customers.
+- **Prompt injection.** The customer's text is data: the LLM can only fill six validated fields.
+
+## Eval hooks
+
+Mounted only when `EVAL_HOOKS_ENABLED=true`. The `tms_api_key` is stored with the conversation, so
+later turns write with the same key. The second call returns only after any TMS write has finished.
+Starting again for an AWB whose conversation under the same key is still open closes the old one
+(outcome `superseded`) and returns a fresh one.
+
+```bash
+curl -X POST https://<api-host>/api/eval/conversations \
+  -H "Content-Type: application/json" \
+  -d '{"awb": "DLVB870100000", "tms_api_key": "<sandbox key>"}'
+# {"conversation_id": "...", "messages": [{"text": "..."}]}
+
+curl -X POST https://<api-host>/api/eval/conversations/<conversation_id>/messages \
+  -H "Content-Type: application/json" \
+  -d '{"text": "kal subah bhej do"}'
+# {"messages": [{"text": "..."}]}
+```
 
 ## Local setup
+
+Needs Python 3.12, Node, and a Postgres: either Docker (`docker compose up -d`, the URL in
+`.env.example` already points at it) or a Neon URL pasted into `DATABASE_URL` as Neon gives it.
+
 ```bash
-docker compose up -d
+cp .env.example .env            # fill in TMS_API_KEY; GOOGLE_API_KEY is optional
 cd backend
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m venv .venv
+source .venv/bin/activate       # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-cp ../.env.example ../.env
-set -a; source ../.env; set +a                      # export env vars for alembic
 alembic upgrade head
-uvicorn app.main:app --reload --env-file ../.env
-pytest
+uvicorn app.main:app --port 8000
+
+cd ../frontend
+npm install
+cp .env.example .env            # VITE_API_BASE=http://localhost:8000 ("mock" runs without a backend)
+npm run dev                     # http://localhost:5173
 ```
+
+`app/config.py` reads the root `.env` itself; do not `source` it (a Neon URL contains `&`).
+A sandbox key comes from `POST /v1/sandbox/tenants` on the TMS with `{"name": "..."}`.
+Starting the backend starts the poller, which opens a conversation for every open NDR on that key.
+
+| Variable | Meaning |
+|---|---|
+| `DATABASE_URL` | Postgres URL; converted for asyncpg in `app/db.py` |
+| `TMS_BASE_URL`, `TMS_API_KEY` | sandbox URL and the key the poller and webhook use |
+| `GOOGLE_API_KEY`, `LLM_MODEL` | Gemini fallback; without a key the fallback is simply off |
+| `EVAL_HOOKS_ENABLED` | mounts `/api/eval/*` |
+| `REMINDER_AFTER_MINUTES`, `HANDOFF_AFTER_MINUTES` | silence before the one reminder (30) and the hand-over (60) |
+| `POLL_INTERVAL_SECONDS` | time between sweeps of open NDRs (300) |
+| `OPS_CONTACT` | shown to the customer on a polite close |
+| `FRONTEND_ORIGIN` | allowed CORS origin; empty allows any |
+| `CHANNEL_COST_PER_CONVERSATION_INR`, `LLM_COST_PER_CALL_INR` | inputs to "cost per rescued shipment" |
+
+## Tests and the sample harness
+
+```bash
+cd backend
+pytest                                             # 1,608 tests
+PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
+# PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
+```
+
+- TMS tests use `respx`; LLM tests replace the one network call. Database tests run against
+  `DATABASE_URL` inside their own schema (`ndr_test_<pid>`), which is dropped afterwards.
+- Tests worth reading first: `test_writeback.py` (same write twice sends one POST; lost response),
+  `test_llm.py` (`test_no_pii_reaches_the_model`), `test_machine.py` (scenarios per outcome),
+  `test_templates.py` (every template in every language passes the guard).
+- The harness plays the 300 sample conversations from the pilot pack (put it in `data/pack/`; it is
+  not in the repo) through the real state machine and database, with an in-memory TMS that records
+  writes. It checks the write, its payload, the final state and that no reply breaks the guard.
+
+**Outcome accuracy on the samples: 300/300 (100%).** The samples are heavily templated, so
+`tests/test_rules.py` adds our own adversarial phrases (negations, complaints, place names that
+contain day or slot words, prompt injection).
+
+## Deployment
+
+[render.yaml](render.yaml) is a Render blueprint with two services, both on the free plan:
+
+- `dellivery-ndr-api`: `pip install -e .`, then `alembic upgrade head && uvicorn ...`; health check
+  on `/health`. Set `DATABASE_URL` (Neon), `TMS_API_KEY`, `GOOGLE_API_KEY` and `FRONTEND_ORIGIN` in
+  the dashboard. Region Ohio, next to the Neon database.
+- `dellivery-ndr-console`: static build of `frontend/`, with `VITE_API_BASE` set to the API URL and
+  a rewrite to `index.html` so chat links open directly.
+
+A free Render service sleeps when idle, and the scheduler sleeps with it, so an uptime pinger calls
+`/health`. After the first deploy, register the webhook:
+`POST /v1/webhooks {"url": "https://<api>/api/webhook/ndr"}`.
+
+## Trade-offs
+
+| Choice | Why | Cost |
+|---|---|---|
+| Rules first, LLM only as fallback | A wrong intent can cause a wrong write; rules are testable and free | Vocabulary must be grown by hand |
+| Templates only, no generated replies | Nothing unreviewed reaches a customer; the guard can be proven over every template | Replies are stiff; tone support is minimal |
+| Confirm before every write | The courier is penalised for a wrong or double booking | One extra turn per conversation |
+| Web chat from a link, not WhatsApp | No third-party account; nothing to install | The customer must open the link |
+| Poller is the source of truth, webhook a speed-up | The TMS team said the webhook drops events | Up to one poll interval of delay if an event is dropped |
+| Scheduler inside the web process | One free service to run | Jobs stop if the service sleeps; single instance only |
+| Direct Gemini call instead of an agent framework | One readable function with a JSON schema | No tool use, which we do not need |
+| Rolling-window limiter at 25/min | Cannot exceed the TMS's fixed window of 30 | Listing 2,000 NDRs is 40 calls, about 2 minutes |
+| Console has no login | Graders need no credentials | Not acceptable in production |
+
+## Known gaps
+
+- The console and its API have no authentication. Phone numbers are masked on screen; addresses are shown.
+- The webhook has no authentication. It takes only the AWB from the request and reads the event from
+  the TMS. The real `ndr.created` payload has not been captured yet, so several shapes are accepted.
+- One conversation per AWB is guaranteed only within one process (no unique index).
+- A bare locality name with no address word ("flat", "road", "nagar" ...) could still reach the LLM.
+- Brand config: allowed actions and languages are enforced; tone only changes the greeting name.
+  Opening and clarifying messages still list options a brand has switched off.
+- In the harness, 2 of 84 Hinglish sample conversations get a reply in another language (all other
+  languages match); the cause has not been investigated.
+- "Rescued" means an outcome was booked. Whether the re-attempt was delivered is not visible in the sandbox.
+- Today's slots are not checked against the clock: "today morning" asked at 6 pm is accepted, as the TMS does.
+- The desk can chat during a takeover but cannot write to the TMS from the console.
+- Still unknown about the TMS: the error for a Sunday re-attempt, how long an idempotency key is
+  remembered, and what a lost response looks like on the wire.
+- The Hindi and Tamil templates have not been read by a native speaker.
+- The frontend has no automated tests.
