@@ -117,11 +117,12 @@ class WriteResult:
     response: dict | None      # the TMS write response (has payment_link, next_attempt ...)
     error_code: str | None     # TMS code such as BAD_DATE, NOT_SERVICEABLE, OPTED_OUT, or "UNAVAILABLE"
 
-def idempotency_key(awb: str, action: str, payload: dict) -> str     # sha256 hex of awb|action|canonical JSON
+def idempotency_key(awb: str, action: str, payload: dict, scope: str) -> str     # sha256 hex of awb|action|canonical JSON|scope
 def change_is_applied(action: str, payload: dict, shipment: dict) -> bool   # compare a GET /shipments body with what we wanted
-async def execute_write(session: AsyncSession, client: TMSClient, awb: str, action: str, payload: dict) -> WriteResult
+async def execute_write(session: AsyncSession, client: TMSClient, awb: str, action: str, payload: dict, scope: str) -> WriteResult
 ```
 `action` is the TMS path segment: `reattempt`, `address`, `payment-mode`, `rto`, `opt-out`.
+`scope` is the id of the conversation that confirmed the outcome: one outcome of one conversation is written once.
 
 Steps in `execute_write`:
 1. Build the key. If a `tms_writes` row with that key is `done`, return its stored response without calling the TMS.
@@ -163,4 +164,4 @@ customer_name, customer_phone_masked, city, last_message, last_message_at, creat
 - metrics = `{total, contacted, resolved, rescued, rescued_pct, handed_to_ops, opted_out, median_minutes_to_resolve,
   by_outcome: {outcome: count}, by_reason: {reason_code: count}, cost_per_rescued_inr}`
 - States: `opened, collecting, awaiting_confirmation, writing, closed, handed_to_ops, opted_out`.
-- Outcomes: `reattempt, address_update, prepaid, rto, opt_out, close_politely, no_reply`. "Rescued" = reattempt, address_update or prepaid.
+- Outcomes: `reattempt, address_update, prepaid, rto, opt_out, close_politely, no_reply, superseded`. "Rescued" = reattempt, address_update or prepaid. `superseded` = closed because a newer conversation for the same AWB and TMS key replaced it; never resolved or rescued.

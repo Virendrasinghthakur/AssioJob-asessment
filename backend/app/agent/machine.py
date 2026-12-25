@@ -12,6 +12,9 @@ to the TMS. The order for every customer message is fixed:
 States: opened -> collecting -> awaiting_confirmation -> writing -> closed,
 plus handed_to_ops and opted_out.
 
+A shipment (one AWB under one TMS key) has at most one open conversation.
+Starting again closes the open one with the outcome "superseded".
+
 `conversation.pending` holds what we have collected so far, for example
 {"intent": "reattempt", "date": "2026-12-24", "slot": "morning"}.
 
@@ -21,6 +24,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import config
@@ -37,6 +41,9 @@ OPENING_LANGUAGES = ("en", "hi", "ta")      # the TMS never sends "hinglish"
 MAX_UNCLEAR_IN_A_ROW = 3                    # after this many, a human takes over
 RESCUED_OUTCOMES = ("reattempt", "address_update", "prepaid")
 ACTIONS = ("reattempt", "address_update", "prepaid", "rto")    # what a brand can switch on or off
+# Every state except "closed" and "opted_out": the conversation is still live.
+OPEN_STATES = ("opened", "collecting", "awaiting_confirmation", "writing", "handed_to_ops")
+SUPERSEDED = "superseded"                   # outcome of a conversation that a newer one replaced
 
 # Words customers put in front of a landmark; we store the landmark without them.
 LANDMARK_PREFIX = re.compile(r"^\s*(near( to)?|opp(osite)?\.?|behind|beside|next to)\s+", re.IGNORECASE)
@@ -78,7 +85,16 @@ def _brand_language(wanted: str, settings: BrandSettings) -> str:
 # ---------------------------------------------------------------------------
 
 async def start_conversation(session: AsyncSession, ndr: dict, tms_api_key: str) -> tuple[Conversation, list[Message]]:
-    """Store the NDR event, open a conversation and send the opening message."""
+    """Store the NDR event, open a conversation and send the opening message.
+
+    Always returns a new conversation. If this shipment (the same AWB under the
+    same TMS key) still has an open one, that one is closed as superseded.
+    """
+    still_open = await _open_conversations(session, ndr["awb"], tms_api_key)
+
+    # The shipment row is keyed by the AWB alone, so it is overwritten with the
+    # event just read: the new conversation acts on today's reason code, customer
+    # and address, also when the row was first stored under another TMS key.
     shipment = await session.get(Shipment, ndr["awb"])
     if shipment is None:
         shipment = Shipment(awb=ndr["awb"], reason_code=ndr["reason_code"], tms_api_key=tms_api_key)
@@ -112,11 +128,41 @@ async def start_conversation(session: AsyncSession, ndr: dict, tms_api_key: str)
     session.add(conversation)
     await session.flush()       # gives the conversation its id
 
+    for old in still_open:
+        _supersede(session, old, replaced_by=conversation.id)
+
     _event(session, shipment.awb, "ndr_received", {"reason_code": shipment.reason_code, "conversation_id": conversation.id})
     reason = shipment.reason_code if shipment.reason_code in KNOWN_REASONS else "CUSTOMER_NOT_REACHABLE"
     opening = _say(session, conversation, f"opening_{reason}", **_customer_values(shipment, settings))
     await session.commit()
     return conversation, [opening]
+
+
+async def _open_conversations(session: AsyncSession, awb: str, tms_api_key: str) -> list[Conversation]:
+    """The open conversations of this shipment. The same AWB under another TMS
+    key is another tenant's shipment, so the key is part of the question."""
+    found = await session.scalars(select(Conversation).where(
+        Conversation.awb == awb,
+        Conversation.tms_api_key == tms_api_key,
+        Conversation.state.in_(OPEN_STATES),
+    ))
+    return list(found)
+
+
+def _supersede(session, conversation: Conversation, replaced_by: str) -> None:
+    """Close a conversation because a newer one for the same shipment replaces it.
+
+    Two live conversations for one parcel would both be reminded and could both
+    write. The state "closed" already means no reminder and no hand-over, and the
+    console knows it. The outcome "superseded" keeps it out of the resolved and
+    rescued numbers; resolved_at stays empty because nothing was resolved.
+    """
+    conversation.state = "closed"
+    conversation.outcome = SUPERSEDED
+    conversation.pending = {}               # whatever waited for a yes is dropped, never written
+    conversation.human_takeover = False     # nobody on the desk needs to look at it any more
+    _event(session, conversation.awb, "conversation_superseded",
+           {"conversation_id": conversation.id, "replaced_by": replaced_by})    # ids only, no PII
 
 
 # ---------------------------------------------------------------------------
@@ -152,8 +198,10 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
         await session.commit()
         return replies
 
-    # When a human has taken over, the agent stays silent.
-    if conversation.human_takeover or conversation.state == "handed_to_ops":
+    # When a human has taken over, the agent stays silent. The same goes for a
+    # superseded conversation: the newer one is where the shipment is handled.
+    if (conversation.human_takeover or conversation.state == "handed_to_ops"
+            or conversation.outcome == SUPERSEDED):
         await session.commit()
         return []
 
@@ -419,7 +467,9 @@ async def _write_outcome(session, conversation, shipment, pending: dict, client,
     # Save "writing" first, so a crash during the write is visible afterwards.
     conversation.state = "writing"
     await session.commit()
-    result = await execute_write(session, client, conversation.awb, action, payload)
+    # The conversation id is part of the idempotency key: a repeated yes sends
+    # the same key again, a later conversation gets a key of its own.
+    result = await execute_write(session, client, conversation.awb, action, payload, scope=conversation.id)
 
     if result.ok:
         _close(session, conversation, intent)
@@ -464,7 +514,7 @@ async def _write_outcome(session, conversation, shipment, pending: dict, client,
 
 async def _opt_out(session, conversation, client) -> list[Message]:
     """STOP: no confirmation question. Tell the TMS, confirm once, never message again."""
-    await execute_write(session, client, conversation.awb, "opt-out", {})
+    await execute_write(session, client, conversation.awb, "opt-out", {}, scope=conversation.id)
     # Even if the TMS write failed, we honour the opt-out on our side. The failed
     # row stays in tms_writes so it can be retried.
     confirmation = _say(session, conversation, "opt_out_confirmed")

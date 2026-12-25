@@ -4,9 +4,10 @@ The problem: the TMS sometimes applies a write and then loses the response.
 If we simply sent it again with a fresh request we could reschedule twice.
 
 How we avoid that:
-1. Every outcome gets an idempotency key made from the AWB, the action and the
-   payload. The same outcome always gives the same key, and the TMS ignores a
-   second request with a key it has already seen.
+1. Every outcome gets an idempotency key made from the AWB, the action, the
+   payload and the conversation that confirmed it. Sending the same outcome of
+   the same conversation again gives the same key, and the TMS ignores a second
+   request with a key it has already seen.
 2. Before calling the TMS we save a row in `tms_writes` (the outbox) and commit.
    If we crash mid-call, the row is the evidence that a write was in flight.
 3. A row marked `done` is never sent again.
@@ -41,16 +42,22 @@ class WriteResult:
     error_code: str | None     # TMS code such as BAD_DATE, NOT_SERVICEABLE, OPTED_OUT, or "UNAVAILABLE"
 
 
-def idempotency_key(awb: str, action: str, payload: dict) -> str:
-    """sha256 of "awb|action|canonical JSON".
+def idempotency_key(awb: str, action: str, payload: dict, scope: str) -> str:
+    """sha256 of "awb|action|canonical JSON|scope".
 
     Canonical JSON sorts the keys and uses no spaces, so {"date", "slot"} and
     {"slot", "date"} give the same key. The payload is part of the key because
     the TMS looks at the key alone: the same key with a different payload would
     silently replay the old response (see docs/tms-notes.md, Idempotency).
+
+    `scope` is the id of the conversation that confirmed the outcome. Without
+    it, a later conversation that confirms an outcome written before (booked
+    morning, changed to evening, changed back to morning) would get the old
+    key, and neither we nor the TMS would apply it. The same holds for the same
+    AWB under another TMS key, which is another tenant's shipment.
     """
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    text = f"{awb}|{action}|{canonical}"
+    text = f"{awb}|{action}|{canonical}|{scope}"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -80,13 +87,14 @@ def change_is_applied(action: str, payload: dict, shipment: dict) -> bool:
 
 
 async def execute_write(session: AsyncSession, client: TMSClient, awb: str,
-                        action: str, payload: dict) -> WriteResult:
-    """Send one outcome to the TMS, once. Safe to call again for the same outcome.
+                        action: str, payload: dict, scope: str) -> WriteResult:
+    """Send one outcome to the TMS, once. Safe to call again for the same
+    outcome of the same conversation (`scope` is the conversation id).
 
     Note: this commits the session, so anything else the caller has added to it
     is committed too.
     """
-    key = idempotency_key(awb, action, payload)
+    key = idempotency_key(awb, action, payload, scope)
 
     # Step 1: already done? Then answer from our own table, no TMS call.
     row = await _find_row(session, key)

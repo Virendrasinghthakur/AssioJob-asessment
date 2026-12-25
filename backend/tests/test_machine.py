@@ -8,12 +8,15 @@ The test database is remote and slow, so there are few tests and each one
 checks many things along the way. Replies are compared with the exact template
 text, which also proves the reply language.
 """
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
+from sqlalchemy import select
 
+from app import config, jobs
 from app.agent import machine, templates
-from app.models import BrandConfig, Shipment
+from app.api import ops
+from app.models import BrandConfig, Shipment, TimelineEvent, utcnow
 from app.safety import guard
 from app.tms.client import TMSError, TMSUnavailable
 
@@ -28,6 +31,9 @@ class FakeTMS:
     def __init__(self, not_serviceable=()):
         self.writes: list[tuple[str, dict]] = []    # writes the TMS applied
         self.calls: list[str] = []                  # every write call, also the rejected ones
+        self.keys: list[str] = []                   # the idempotency key of every write call
+        self.answered: dict[str, dict] = {}         # key -> response, to replay like the real TMS
+        self.crash_once = False                     # apply the next write, then die like a killed process
         self.not_serviceable = set(not_serviceable)
         self.reject_once: dict[str, Exception] = {}  # action -> error raised by the next such write
         self.lose_response = False                  # apply the write, then fail (the response is "lost")
@@ -39,15 +45,23 @@ class FakeTMS:
 
     async def write(self, awb: str, action: str, payload: dict, idempotency_key: str) -> dict:
         self.calls.append(action)
+        self.keys.append(idempotency_key)
         if action in self.reject_once:
             raise self.reject_once.pop(action)
+        if idempotency_key in self.answered:
+            # The real TMS looks at the key alone: same key, same answer, no second change.
+            return self.answered[idempotency_key]
         self.writes.append((action, payload))
         if action == "reattempt":
             self.next_attempt = {"date": payload["date"], "slot": payload["slot"]}
+        link = PAYMENT_LINK + awb if action == "payment-mode" else None
+        self.answered[idempotency_key] = {"awb": awb, "status": "OK", "payment_link": link}
+        if self.crash_once:
+            self.crash_once = False
+            raise RuntimeError("the process died during the write")
         if self.lose_response:
             raise TMSUnavailable("the response was lost")
-        link = PAYMENT_LINK + awb if action == "payment-mode" else None
-        return {"awb": awb, "status": "OK", "payment_link": link}
+        return self.answered[idempotency_key]
 
     async def get_shipment(self, awb: str) -> dict:
         return {"awb": awb, "next_attempt": self.next_attempt}
@@ -90,7 +104,8 @@ class Chat:
 
 
 async def open_chat(session, awb: str, reason: str = "CUSTOMER_NOT_REACHABLE", today: date = WEDNESDAY,
-                    tms: FakeTMS | None = None, brand: str = "Plum", language: str | None = None) -> Chat:
+                    tms: FakeTMS | None = None, brand: str = "Plum", language: str | None = None,
+                    tms_api_key: str = "test-key") -> Chat:
     chat = Chat(session, today, tms or FakeTMS())
     ndr = {
         "ndr_id": "N" + awb, "awb": awb, "brand": brand, "reason_code": reason,
@@ -98,7 +113,7 @@ async def open_chat(session, awb: str, reason: str = "CUSTOMER_NOT_REACHABLE", t
         "customer": {"name": "Asha Rao", "phone": "9000000000", "preferred_language": language},
         "address": {"line1": "1, Old Road", "city": "Pune", "pincode": "110001"},
     }
-    chat.conversation, opening = await machine.start_conversation(session, ndr, "test-key")
+    chat.conversation, opening = await machine.start_conversation(session, ndr, tms_api_key)
     chat.shipment = await session.get(Shipment, awb)
     chat.opening = opening[0].text
     assert guard.violates(chat.opening) is False
@@ -445,6 +460,108 @@ async def test_failed_write_never_says_done_and_a_lost_response_is_recognised(se
     await session.commit()
     assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
     assert [(payload["date"], payload["slot"]) for _, payload in chat.tms.writes] == [("2026-12-24", "morning")]
+
+
+# ---------------------------------------------------------------------------
+# More than one conversation for the same shipment
+# ---------------------------------------------------------------------------
+
+async def test_each_conversation_writes_its_own_outcome_and_a_retry_writes_once(session):
+    tomorrow = date(2026, 12, 24)
+
+    # Morning, then evening, then morning again, each in a new conversation.
+    # The third write must reach the TMS, or the TMS would stay on "evening".
+    tms = FakeTMS()
+    for slot in ("morning", "evening", "morning"):
+        chat = await open_chat(session, "AGAIN1", tms=tms)
+        await chat.say(f"tomorrow {slot}")
+        assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot=slot)
+    assert [payload["slot"] for _, payload in tms.writes] == ["morning", "evening", "morning"]
+    assert len(set(tms.keys)) == 3
+    assert tms.next_attempt == {"date": "2026-12-24", "slot": "morning"}
+
+    # The same AWB and the same outcome under two TMS keys: two tenants, and
+    # each tenant's TMS gets its own write.
+    ours, theirs = FakeTMS(), FakeTMS()
+    for tms, api_key in ((ours, "our-key"), (theirs, "grader-key")):
+        chat = await open_chat(session, "TENANT1", tms=tms, tms_api_key=api_key)
+        await chat.say("tomorrow morning")
+        assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert (len(ours.writes), len(theirs.writes)) == (1, 1)
+
+    # A retry inside one conversation: the request dies after the TMS applied
+    # the write. The next yes sends the same key, so nothing changes twice.
+    chat = await open_chat(session, "RETRY1")
+    await chat.say("tomorrow morning")
+    chat.tms.crash_once = True
+    with pytest.raises(RuntimeError):
+        await chat.say("yes")
+    assert chat.state == "writing"
+    assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert len(chat.tms.keys) == 2 and len(set(chat.tms.keys)) == 1
+    assert len(chat.tms.writes) == 1
+
+
+async def test_starting_again_supersedes_the_open_conversation_of_the_same_tenant(session, session_factory):
+    tomorrow = date(2026, 12, 24)
+    tms = FakeTMS()
+    old = await open_chat(session, "DUP1", tms=tms)
+    await old.say("tomorrow morning")                   # a re-attempt waits for a yes
+    old.conversation.human_takeover = True
+    await session.commit()
+    other_tenant = await open_chat(session, "DUP1", tms_api_key="other-key")
+
+    new = await open_chat(session, "DUP1", tms=tms)
+
+    # A fresh conversation with a fresh opening message, not the old one again.
+    assert new.conversation.id != old.conversation.id
+    assert new.opening == old.opening
+    assert (new.state, new.pending) == ("opened", {})
+    # The old one is closed without a result, and no longer waits for a person.
+    assert (old.state, old.conversation.outcome, old.pending) == ("closed", "superseded", {})
+    assert (old.conversation.human_takeover, old.conversation.resolved_at) == (False, None)
+    # The same AWB under another key is another tenant's shipment: left alone.
+    assert (other_tenant.state, other_tenant.conversation.outcome) == ("opened", None)
+
+    # The timeline says what happened, with ids only.
+    events = await session.scalars(select(TimelineEvent).where(TimelineEvent.type == "conversation_superseded"))
+    assert [event.detail for event in events] == [
+        {"conversation_id": old.conversation.id, "replaced_by": new.conversation.id}]
+
+    # The agent no longer answers in the old one, and its pending re-attempt is never written.
+    assert await old.say("yes") == []
+    assert await old.say("cancel the order") == []
+    assert await old.say("Deliver on Saturday evening") == []
+    assert (old.state, tms.calls) == ("closed", [])
+
+    # Only the two live conversations get the reminder.
+    later = utcnow() + timedelta(minutes=config.REMINDER_AFTER_MINUTES + 5)
+    assert await jobs.send_reminders(session_factory, now=later) == 2
+    await session.refresh(old.conversation)
+    assert old.conversation.reminder_sent_at is None
+
+    # The new one works as usual, and only its result is counted.
+    await new.say("tomorrow evening")
+    assert await new.say("yes") == new.said("done_reattempt", day=new.day(tomorrow), slot="evening")
+    numbers = await ops.metrics(session)
+    assert numbers["by_outcome"] == {"reattempt": 1, "superseded": 1}
+    assert (numbers["resolved"], numbers["rescued"], numbers["handed_to_ops"]) == (1, 1, 0)
+
+    # STOP still wins, even in a superseded conversation.
+    assert await old.say("STOP") == old.said("opt_out_confirmed")
+    assert tms.calls == ["reattempt", "opt-out"]
+
+
+async def test_a_new_start_uses_the_ndr_just_read_not_the_stored_shipment(session):
+    # Our poller stored this AWB first. Then another TMS key starts a conversation
+    # for it with a different reason and language: the new conversation must act
+    # on what was just read with that key.
+    await open_chat(session, "FRESH1", reason="CUSTOMER_NOT_REACHABLE")
+    theirs = await open_chat(session, "FRESH1", reason="COD_NOT_READY", language="hi", tms_api_key="grader-key")
+
+    assert theirs.opening == templates.render("opening_COD_NOT_READY", "hi", name="Asha", brand="Plum", amount=499)
+    assert (theirs.shipment.reason_code, theirs.shipment.language_hint) == ("COD_NOT_READY", "hi")
+    assert (theirs.conversation.language, theirs.conversation.tms_api_key) == ("hi", "grader-key")
 
 
 # ---------------------------------------------------------------------------

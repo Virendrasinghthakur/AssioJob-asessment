@@ -16,6 +16,7 @@ from app.tms.writeback import change_is_applied, execute_write, idempotency_key
 
 BASE = "https://tms.test"
 AWB = "DLVS0001"
+SCOPE = "conversation-1"       # the id of the conversation whose outcome is written
 REATTEMPT = {"date": "2026-12-24", "slot": "morning"}
 REATTEMPT_URL = f"{BASE}/v1/shipments/{AWB}/reattempt"
 SHIPMENT_URL = f"{BASE}/v1/shipments/{AWB}"
@@ -66,23 +67,29 @@ async def all_rows(session, model) -> list:
 # ---- idempotency key (no database) -------------------------------------------
 
 def test_key_is_stable_and_is_a_sha256_hex():
-    first = idempotency_key(AWB, "reattempt", REATTEMPT)
-    second = idempotency_key(AWB, "reattempt", dict(REATTEMPT))
+    first = idempotency_key(AWB, "reattempt", REATTEMPT, SCOPE)
+    second = idempotency_key(AWB, "reattempt", dict(REATTEMPT), SCOPE)
     assert first == second
     assert len(first) == 64
 
 
 def test_key_ignores_the_order_of_payload_keys():
-    one = idempotency_key(AWB, "reattempt", {"date": "2026-12-24", "slot": "morning"})
-    other = idempotency_key(AWB, "reattempt", {"slot": "morning", "date": "2026-12-24"})
+    one = idempotency_key(AWB, "reattempt", {"date": "2026-12-24", "slot": "morning"}, SCOPE)
+    other = idempotency_key(AWB, "reattempt", {"slot": "morning", "date": "2026-12-24"}, SCOPE)
     assert one == other
 
 
 def test_key_changes_with_payload_action_and_awb():
-    base = idempotency_key(AWB, "reattempt", REATTEMPT)
-    assert idempotency_key(AWB, "reattempt", {"date": "2026-12-24", "slot": "evening"}) != base
-    assert idempotency_key(AWB, "rto", REATTEMPT) != base
-    assert idempotency_key("DLVS0002", "reattempt", REATTEMPT) != base
+    base = idempotency_key(AWB, "reattempt", REATTEMPT, SCOPE)
+    assert idempotency_key(AWB, "reattempt", {"date": "2026-12-24", "slot": "evening"}, SCOPE) != base
+    assert idempotency_key(AWB, "rto", REATTEMPT, SCOPE) != base
+    assert idempotency_key("DLVS0002", "reattempt", REATTEMPT, SCOPE) != base
+
+
+def test_key_changes_with_the_conversation():
+    # The same outcome confirmed in another conversation is a new write.
+    assert (idempotency_key(AWB, "reattempt", REATTEMPT, "conversation-1")
+            != idempotency_key(AWB, "reattempt", REATTEMPT, "conversation-2"))
 
 
 # ---- change_is_applied (no database) -----------------------------------------
@@ -142,13 +149,13 @@ async def test_happy_path_one_post_row_done_and_timeline(session, session_factor
 
     route = respx.post(REATTEMPT_URL).mock(side_effect=tms_answers)
 
-    result = await execute_write(session, client, AWB, "reattempt", REATTEMPT)
+    result = await execute_write(session, client, AWB, "reattempt", REATTEMPT, SCOPE)
 
     assert result.ok is True
     assert result.response == REATTEMPT_RESPONSE
     assert result.error_code is None
     assert route.call_count == 1
-    key = idempotency_key(AWB, "reattempt", REATTEMPT)
+    key = idempotency_key(AWB, "reattempt", REATTEMPT, SCOPE)
     assert route.calls[0].request.headers["Idempotency-Key"] == key
     assert seen_during_call == ["pending"]
 
@@ -167,9 +174,9 @@ async def test_happy_path_one_post_row_done_and_timeline(session, session_factor
 async def test_same_write_twice_sends_one_post(session, client):
     route = respx.post(REATTEMPT_URL).respond(200, json=REATTEMPT_RESPONSE)
 
-    first = await execute_write(session, client, AWB, "reattempt", REATTEMPT)
+    first = await execute_write(session, client, AWB, "reattempt", REATTEMPT, SCOPE)
     # Same outcome, keys in another order: must be recognised as the same write.
-    second = await execute_write(session, client, AWB, "reattempt", {"slot": "morning", "date": "2026-12-24"})
+    second = await execute_write(session, client, AWB, "reattempt", {"slot": "morning", "date": "2026-12-24"}, SCOPE)
 
     assert route.call_count == 1
     assert second.ok is True
@@ -179,13 +186,54 @@ async def test_same_write_twice_sends_one_post(session, client):
 
 
 @respx.mock
+async def test_a_then_b_then_a_from_three_conversations_sends_three_writes(session, client):
+    # Booked morning, changed to evening, changed back to morning, each time in a
+    # new conversation. The third write must reach the TMS: answering it from the
+    # first `done` row would leave the TMS on "evening".
+    evening = {"date": "2026-12-24", "slot": "evening"}
+    route = respx.post(REATTEMPT_URL).respond(200, json=REATTEMPT_RESPONSE)
+
+    await execute_write(session, client, AWB, "reattempt", REATTEMPT, "conversation-1")
+    await execute_write(session, client, AWB, "reattempt", evening, "conversation-2")
+    third = await execute_write(session, client, AWB, "reattempt", REATTEMPT, "conversation-3")
+
+    assert third.ok is True
+    assert route.call_count == 3
+    keys = [call.request.headers["Idempotency-Key"] for call in route.calls]
+    assert len(set(keys)) == 3                  # the TMS replays by key alone, so each needs its own
+    rows = await all_rows(session, TmsWrite)
+    assert [(row.status, row.payload["slot"]) for row in rows] == [
+        ("done", "morning"), ("done", "evening"), ("done", "morning")]
+
+
+@respx.mock
+async def test_same_outcome_for_two_tenants_reaches_each_tenants_tms(session, client):
+    # The same AWB under another TMS key is another tenant's shipment. A write
+    # we already made for our tenant says nothing about theirs.
+    fake_time = FakeTime()
+    limiter = RateLimiter(clock=fake_time.clock, sleep=fake_time.sleep)
+    other_tenant = TMSClient("other-key", base_url=BASE, limiter=limiter, sleep=fake_time.sleep)
+    route = respx.post(REATTEMPT_URL).respond(200, json=REATTEMPT_RESPONSE)
+
+    try:
+        ours = await execute_write(session, client, AWB, "reattempt", REATTEMPT, "conversation-ours")
+        theirs = await execute_write(session, other_tenant, AWB, "reattempt", REATTEMPT, "conversation-theirs")
+    finally:
+        await other_tenant.close()
+
+    assert (ours.ok, theirs.ok) == (True, True)
+    assert [call.request.headers["Authorization"] for call in route.calls] == ["Bearer test-key", "Bearer other-key"]
+    assert len(await all_rows(session, TmsWrite)) == 2
+
+
+@respx.mock
 async def test_response_lost_but_shipment_shows_the_change(session, client):
     payload = {"line1": "12 MG Road", "landmark": "Near SBI", "pincode": "400014"}
     post = respx.post(f"{BASE}/v1/shipments/{AWB}/address").mock(side_effect=httpx.ReadTimeout("response lost"))
     updated = {**UNTOUCHED_SHIPMENT, "address": {"line1": "12 MG Road", "city": "Mumbai", "pincode": "400014"}}
     get = respx.get(SHIPMENT_URL).respond(200, json=updated)
 
-    result = await execute_write(session, client, AWB, "address", payload)
+    result = await execute_write(session, client, AWB, "address", payload, SCOPE)
 
     assert post.call_count == MAX_TRIES
     assert get.call_count == 1
@@ -208,14 +256,14 @@ async def test_response_lost_and_not_applied_then_a_retry_reuses_the_row(session
     post = respx.post(REATTEMPT_URL).mock(side_effect=lost + [httpx.Response(200, json=REATTEMPT_RESPONSE)])
     respx.get(SHIPMENT_URL).respond(200, json=UNTOUCHED_SHIPMENT)
 
-    first = await execute_write(session, client, AWB, "reattempt", REATTEMPT)
+    first = await execute_write(session, client, AWB, "reattempt", REATTEMPT, SCOPE)
 
     assert first.ok is False
     assert first.error_code == "UNAVAILABLE"
     [row] = await all_rows(session, TmsWrite)
     assert (row.status, row.error_code, row.attempts) == ("failed", "UNAVAILABLE", 1)
 
-    second = await execute_write(session, client, AWB, "reattempt", REATTEMPT)
+    second = await execute_write(session, client, AWB, "reattempt", REATTEMPT, SCOPE)
 
     assert second.ok is True
     [row] = await all_rows(session, TmsWrite)                  # still one row: it was reused
@@ -223,7 +271,7 @@ async def test_response_lost_and_not_applied_then_a_retry_reuses_the_row(session
 
     # Every POST, first round and retry, carried the same key.
     keys = {call.request.headers["Idempotency-Key"] for call in post.calls}
-    assert keys == {idempotency_key(AWB, "reattempt", REATTEMPT)}
+    assert keys == {idempotency_key(AWB, "reattempt", REATTEMPT, SCOPE)}
     assert post.call_count == MAX_TRIES + 1
 
     events = await all_rows(session, TimelineEvent)
@@ -235,7 +283,7 @@ async def test_response_lost_and_the_check_also_fails(session, client):
     respx.post(REATTEMPT_URL).mock(side_effect=httpx.ReadTimeout("response lost"))
     get = respx.get(SHIPMENT_URL).respond(500)
 
-    result = await execute_write(session, client, AWB, "reattempt", REATTEMPT)
+    result = await execute_write(session, client, AWB, "reattempt", REATTEMPT, SCOPE)
 
     assert get.call_count == MAX_TRIES
     assert result.ok is False
@@ -249,7 +297,7 @@ async def test_4xx_marks_the_row_failed_with_the_tms_code(session, client):
     route = respx.post(REATTEMPT_URL).respond(
         422, json={"error": {"code": "BAD_DATE", "message": "date must be between ..."}})
 
-    result = await execute_write(session, client, AWB, "reattempt", {"date": "2020-01-01", "slot": "morning"})
+    result = await execute_write(session, client, AWB, "reattempt", {"date": "2020-01-01", "slot": "morning"}, SCOPE)
 
     assert route.call_count == 1                                # a 4xx is never retried
     assert result.ok is False
