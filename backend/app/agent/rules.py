@@ -128,6 +128,11 @@ OPT_OUT_TA = [
     "செய்தி அனுப்ப வேண்டாம்", "செய்தி அனுப்பாத", "குறுஞ்செய்தி வேண்டாம்",
 ]
 OPT_OUT_PHRASES = _matcher(OPT_OUT_EN, OPT_OUT_HINGLISH, OPT_OUT_HI, OPT_OUT_TA)
+# "don't send me any more messages": a negation, "send", then a message word
+# within a few words. ("Don't send the parcel" is a refusal, not an opt-out.)
+OPT_OUT_NO_MESSAGES = re.compile(
+    r"\b(?:don't|dont|do not|never|stop)\s+send(?:ing)?\s+(?:\w+\s+){0,3}(?:messages?|msgs?|sms|texts?|whatsapp)\b"
+)
 
 # The word "stop" used in another sense. These are removed before we look for
 # a leftover "stop". "stop wasting my time" is abuse in the sample data, and
@@ -139,6 +144,9 @@ STOP_OTHER_SENSES = _matcher([
     "don't stop", "dont stop", "do not stop",
     "stop the delivery", "stop the order", "stop the parcel", "stop the shipment",
     "stop delivery", "stop order", "stop this order", "stop my order",
+    "stop this delivery", "stop my delivery", "stop this parcel", "stop my parcel",
+    # Hinglish word order: "delivery stop kar do" (also a cancellation).
+    "delivery stop", "order stop", "parcel stop",
 ])
 STOP_WORD = re.compile(r"\bstop\b")
 
@@ -155,7 +163,7 @@ def is_stop(text: str) -> bool:
     low = _clean(text).lower()
     if NOT_A_LETTER.sub("", low) in STOP_ALONE:
         return True
-    if OPT_OUT_PHRASES.search(low):
+    if OPT_OUT_PHRASES.search(low) or OPT_OUT_NO_MESSAGES.search(low):
         return True
     without_other_senses = STOP_OTHER_SENSES.sub(" ", low)
     return bool(STOP_WORD.search(without_other_senses))
@@ -169,14 +177,19 @@ def is_stop(text: str) -> bool:
 # ("useless service"); they only count as abuse when the message asks for
 # nothing else, so "bekaar service hai, kal bhej do" still gets rescued.
 ABUSE_STRONG_EN = [
-    "idiot*", "stupid*", "fool*", "moron*", "bastard*", "bloody", "shut up", "go to hell",
-    "get lost", "fuck*", "shit*", "bullshit", "asshole*", "bitch*", "scammer*", "thief", "thieves",
+    "idiot*", "stupid*", "fool", "fools", "foolish", "moron*", "bastard*", "bloody", "shut up",
+    "go to hell", "get lost", "fuck*", "bullshit", "asshole*", "bitch*", "scammer*", "thief", "thieves",
+    # Not "shit*": that would match the name Shital and "Shitla Mata Mandir".
+    "shit", "shitty",
     "cheater*", "liar*", "wasting my time", "waste of time", "waste my time",
 ]
 ABUSE_STRONG_HINGLISH = [
     "pagal", "paagal", "gadha", "gadhe", "ullu", "kutta", "kutte", "kamina", "kamine", "harami",
     "haramkhor", "saala", "saale", "chutiya", "chutiye", "madarchod", "behenchod", "bhenchod",
-    "bhosdi*", "gandu", "gaandu", "nikamma", "nikamme", "chor",
+    "bhosdi*", "gandu", "gaandu", "nikamma", "nikamme",
+    # "chor" (thief) is only an insult when it is aimed at us: "Chor Bazaar" is a market.
+    "chor ho", "chor hai", "chor hain", "chor log", "chor company", "chor saale",
+    "tum chor", "tum log chor", "aap chor", "sab chor", "sabhi chor",
     # "Bewakoof" is also a brand in the pilot, so only the insulting phrases count.
     "bewakoof ho", "bewakoof log", "bewakoof bana*", "bewakoof samjh*", "bevkoof", "bewkoof",
     "dimaag mat kha*", "dimag mat kha*", "bheja mat kha*", "sir mat kha*", "sar mat kha*",
@@ -184,16 +197,18 @@ ABUSE_STRONG_HINGLISH = [
     "tang mat kar*", "pareshan mat kar*", "pareshaan mat kar*",
     "baar baar message", "bar bar message", "baar baar msg", "bar bar msg",
     "chup raho", "chup kar*", "muh band",
-    "loosu", "muttal", "poda", "podi",
+    # "podi" / "போடி" are left out: Podi (Bodi) is a town and "podi" is a food.
+    "loosu", "muttal", "poda",
 ]
 ABUSE_STRONG_HI = [
     "पागल", "बेवकूफ", "गधा", "गधे", "उल्लू", "कुत्ता", "कुत्ते", "कमीना", "कमीने", "हरामी",
-    "हरामखोर", "साला", "साले", "चोर", "निकम्मा", "निकम्मे",
+    "हरामखोर", "साला", "साले", "निकम्मा", "निकम्मे",
+    "चोर हो", "चोर है", "चोर हैं", "चोर लोग", "चोर कंपनी", "तुम चोर", "आप चोर", "सब चोर",
     "परेशान मत कर*", "तंग मत कर*", "दिमाग मत खा*", "भाड़ में", "चुप रहो", "चुप कर*",
     "बार बार मैसेज", "बार-बार मैसेज",
 ]
 ABUSE_STRONG_TA = [
-    "முட்டாள்", "லூசு", "நாய்", "பைத்தியம்", "போடா", "போடி", "வாயை மூடு", "சனியன்",
+    "முட்டாள்", "லூசு", "நாய்", "பைத்தியம்", "போடா", "வாயை மூடு", "சனியன்",
     "திருடன்", "திருடர்", "ஏமாற்றுக்கார",
     "தொல்லை செய்யாத", "தொல்லை பண்ணாத", "தொல்லை கொடுக்காத",
     "தொந்தரவு செய்யாத", "தொந்தரவு பண்ணாத",
@@ -242,9 +257,16 @@ RTO_EN = [
     "don't need", "dont need", "do not need", "not needed", "not required",
     "never ordered", "not ordered", "did not order", "didn't order", "didnt order",
     "haven't ordered", "havent ordered", "have not ordered", "not my order", "not mine",
-    "cancel*", "return", "return it", "send it back", "send back", "take it back", "rto",
-    "not interested", "refuse to accept", "won't accept", "wont accept", "will not accept",
+    # Not a bare "return": "I return home at 6" is not a refusal.
+    "cancel*", "return it", "return this", "return the", "return to", "return order",
+    "return parcel", "please return", "want to return", "send it back", "send back",
+    "take it back", "let it go back", "rto",
+    "not interested", "refuse to accept", "i refuse",
+    "won't accept", "wont accept", "will not accept",
     "not accepting", "stop the delivery", "stop the order", "stop delivery", "stop order",
+    "stop this delivery", "stop my delivery", "stop this order", "stop my order",
+    # Never ordered it.
+    "who ordered", "not my parcel", "not my package", "not our order", "wrong person",
 ]
 RTO_HINGLISH = [
     "nahi chahiye", "nahin chahiye", "nhi chahiye", "nai chahiye", "nahi chaiye", "nhi chaiye",
@@ -256,20 +278,34 @@ RTO_HINGLISH = [
     "mat bhejo", "mat bhejna", "mat bhejiye", "mat lao", "mat lana",
     "wapas le*", "wapas kar*", "wapas bhej*", "vapas le*", "vapas kar*", "vapas bhej*",
     "waapas le*", "waapas kar*", "wapis le*", "wapis kar*", "wapis bhej*", "return kar*",
+    "delivery stop", "order stop", "parcel stop", "delivery rok*", "order rok*",
+    "zarurat nahi", "zaroorat nahi", "jarurat nahi", "jaroorat nahi",
+    # "mana kar do" (refuse it) ends in "kar do", which alone would read as a yes.
+    "mana kar*", "refuse kar*", "reject kar*",
+    # Never ordered it: "pata nahi kisne mangaya", "ye mera order nahi hai".
+    "kisne order", "kisne mangaya", "kisne mangwaya", "kisne manga*", "kisne bheja",
+    "kisi ne order nahi", "mera order nahi", "mera parcel nahi", "mera nahi hai", "hamara nahi hai",
     "vendam", "vendaam", "venda", "thevai illai",
 ]
 RTO_HI = [
     "नहीं चाहिए", "नही चाहिए", "नहीं चाहिये", "नही चाहिये", "चाहिए नहीं",
-    "नहीं लेना", "नही लेना", "नहीं लूंगा", "नहीं लूंगी", "नही लूंगा",
+    "नहीं लेना", "नही लेना", "नहीं लूंगा", "नहीं लूंगी", "नही लूंगा", "जरूरत नहीं", "जरूरत नही",
     "ऑर्डर नहीं किया", "आर्डर नहीं किया", "ऑर्डर ही नहीं किया", "आर्डर ही नहीं किया",
     "ऑर्डर नही किया", "आर्डर नही किया", "नहीं मंगाया", "नहीं मंगवाया", "मंगाया ही नहीं",
     "रद्द*", "कैंसिल*", "कैंसल*", "रिटर्न*", "लौटा*",
     "वापस ले*", "वापस कर*", "वापस भेज*", "मत भेजो", "मत भेजिए", "मत लाओ", "मत लाइए",
+    "मना कर*", "रिजेक्ट कर*",
+    # Never ordered it.
+    "किसने ऑर्डर", "किसने आर्डर", "किसने मंगाया", "किसने मंगवाया", "किसने भेजा",
+    "मेरा ऑर्डर नहीं", "मेरा आर्डर नहीं", "मेरा पार्सल नहीं", "मेरा नहीं है",
 ]
 RTO_TA = [
     "வேண்டாம்", "வேணாம்", "தேவையில்லை", "தேவை இல்லை",
     "ஆர்டர் செய்யவில்லை", "ஆர்டர் பண்ணவில்லை", "ஆர்டர் பண்ணல", "ஆர்டர் செய்யல",
     "ரத்து", "கேன்சல்", "ரிட்டர்ன்", "திருப்பி அனுப்ப", "திரும்ப அனுப்ப", "வாங்க மாட்டேன்",
+    # Never ordered it: "who ordered this", "this is not mine", "I did not buy it".
+    "யார் ஆர்டர்", "ஆர்டர் செய்யவே இல்லை", "ஆர்டர் பண்ணவே இல்ல", "என்னுடையது இல்லை",
+    "என்னுடையது அல்ல", "என் ஆர்டர் இல்லை", "என்னுடைய ஆர்டர் இல்லை", "வாங்கவில்லை",
 ]
 RTO = _matcher(RTO_EN, RTO_HINGLISH, RTO_HI, RTO_TA)
 
@@ -278,47 +314,144 @@ KEEP_ORDER = _matcher([
     "don't cancel", "dont cancel", "do not cancel", "not cancel", "cancel mat", "cancel nahi",
     "don't stop", "dont stop", "do not stop",
     "cancel na", "don't return", "dont return", "do not return", "return mat", "wapas mat",
-    "रद्द मत", "कैंसिल मत", "वापस मत", "ரத்து செய்ய வேண்டாம்", "ரத்து செய்யாத",
+    "mat cancel", "mat karo cancel", "mat return", "mat karo return",
+    "don't want to cancel", "dont want to cancel", "do not want to cancel", "not want to cancel",
+    "don't want to return", "dont want to return", "do not want to return", "not want to return",
+    "return nahi", "wapas nahi", "vapas nahi", "vapas mat",
+    "रद्द मत", "कैंसिल मत", "वापस मत", "रद्द नहीं", "कैंसिल नहीं", "वापस नहीं",
+    "मत करो कैंसिल", "मत करो रद्द",
+    "ரத்து செய்ய வேண்டாம்", "ரத்து செய்யாத", "ரத்து பண்ண வேண்டாம்", "ரத்து வேண்டாம்",
+    "கேன்சல் செய்ய வேண்டாம்", "கேன்சல் பண்ண வேண்டாம்", "கேன்சல் வேண்டாம்",
+    "திருப்பி அனுப்ப வேண்டாம்",
 ])
+# "don't want to wait" / "I want to know": "want to <do something>" is neither
+# a refusal nor a request for the parcel, unless the verb is about taking it.
+# ("no need to deliver" is left alone: it is a refusal, see REFUSES_DELIVERY.)
+WANT_TO_DO = re.compile(r"(?<!\bno\s)\b(?:want|need|wish)\s+to\s+(?!take|accept|receive|buy|keep|have|get|collect)")
+# Tamil "வேண்டாம்" (do not want) said about something other than the parcel:
+# "கால் பண்ண வேண்டாம்" (do not call), "கேஷ் வேண்டாம்" (not cash),
+# "கவலைப்பட வேண்டாம்" (do not worry), "காத்திருக்க வேண்டாம்" (do not wait).
+NOT_THE_PARCEL_TA = re.compile(
+    r"(?:கால்|போன்|அழைக்க|கேஷ்|ரொக்கம்|காசு|கவலைப்பட|காத்திருக்க)\s+(?:பண்ண\s+|செய்ய\s+)?(?:வேண்டாம்|வேணாம்)"
+)
+
+# --- Refusing the delivery: a "do not" joined to a delivery verb, in any of
+# the four languages. "Don't deliver it" must never be read as "deliver it".
+# The lookbehinds skip complaints such as "you don't deliver on time".
+_REFUSE_EN = (
+    r"(?<!you\s)(?<!they\s)(?<!guys\s)(?<!people\s)"
+    r"(?:\bdon't|\bdont|\bdo not|\bnever|\bno need to|\bnot to)\s+(?:re-?)?(?:deliver|send|bring|dispatch|ship)\b"
+    # "no delivery please"
+    r"|\bno\s+(?:re-?)?delivery\b"
+)
+_VERB_HINGLISH = r"(?:deliver\w*|bhej\w*|lao|lana|laiye)"
+_REFUSE_HINGLISH = (
+    # "mat deliver karo", "mat bhejna", "mat karo deliver"
+    rf"\bmat\s+(?:kar\w*\s+)?{_VERB_HINGLISH}\b"
+    # "deliver mat karo", "bhejna mat", "deliver karna mat"
+    rf"|\b{_VERB_HINGLISH}\s+(?:kar\w*\s+)?mat\b"
+    # "deliver nahi karna", "delivery nahi chahiye" (but not "deliver nahi hua", a complaint)
+    rf"|\b{_VERB_HINGLISH}\s+(?:nahi|nahin|nhi)\s+(?:karn\w+|karwan\w+|chahiye|chaiye)\b"
+    r"|\b(?:nahi|nahin|nhi)\s+(?:bhejna|lana)\b"
+)
+_VERB_HI = r"(?:डिलीवर\S*|भेज\S*|लाना|लाओ|लाइए)"
+_REFUSE_HI = (
+    # The same word orders as Hinglish, with an optional "कर-" word in between.
+    rf"मत\s+(?:कर\S*\s+)?{_VERB_HI}|{_VERB_HI}\s+(?:कर\S*\s+)?मत(?![{DEVANAGARI}])"
+    rf"|{_VERB_HI}\s+(?:नहीं|नही)\s+(?:करन|करवान|चाहिए)|(?:नहीं|नही)\s+भेजना"
+)
+_REFUSE_TA = (
+    # "அனுப்ப வேண்டாம்", "டெலிவரி செய்ய வேண்டாம்", "கொண்டு வர வேண்டாம்"
+    r"(?:அனுப்ப|டெலிவரி|டெலிவர்|கொண்டு\s+வர)\S*\s+(?:செய்ய\s+|பண்ண\s+)?(?:வேண்டாம்|வேணாம்)"
+    # "அனுப்பாதீங்க", "கொண்டு வராதீர்கள்" (negative commands)
+    r"|அனுப்பாத|கொண்டு\s+வராத"
+)
+REFUSES_DELIVERY = re.compile(f"{_REFUSE_EN}|{_REFUSE_HINGLISH}|{_REFUSE_HI}|{_REFUSE_TA}")
+
+# "It was not delivered", "deliver nahi hua", "டெலிவரி செய்யவில்லை": a complaint
+# that something did NOT happen. The verb in it is not a request to deliver.
+DID_NOT_HAPPEN = re.compile(
+    # English: a negation, up to two small words, then the verb
+    r"(?:\bnot|\bnever|n't|\bdont|\bdidnt|\bnobody|\bno one)\s+"
+    r"(?:(?:even|been|yet|you|they|he|get|got|to)\s+){0,2}"
+    r"(?:deliver\w*|redeliver\w*|reschedul\w*|reattempt\w*|come|came|send|sent|bring|brought|tried|try)\b"
+    r"(?:\s+to\s+deliver\w*)?"
+    # Hinglish and Hindi: the verb, then "nahi" ("deliver nahi hua") ...
+    rf"|\b{_VERB_HINGLISH}\s+(?:hi\s+|bhi\s+)?(?:nahi|nahin|nhi)\b"
+    rf"|{_VERB_HI}\s+(?:ही\s+|भी\s+)?(?:नहीं|नही)"
+    # ... or "nahi", then a past verb ("parcel nahi aaya", "call nahi kiya")
+    r"|\b(?:nahi|nahin|nhi)\s+(?:aaya|aayi|aaye|mila|mili|hua|hui|kiya|kia|diya)\b"
+    r"|(?:नहीं|नही)\s+(?:आया|आई|आए|मिला|मिली|हुआ|हुई|किया|दिया)"
+    # Tamil: a verb ending in "-வில்லை" (did not) or "மாட்ட-" (will not),
+    # or "-வே இல்லை" (did not at all): "வரவே இல்லை"
+    rf"|[{TAMIL}]+(?:வில்லை|மாட்டேன்|மாட்டோம்|மாட்டார்|வே\s+இல்ல)"
+)
+# "chahiye tha" (I wanted it, earlier) is the past tense: not a request now.
+WANTED_EARLIER = re.compile(r"\b(?:chahiye|chaiye|chahie)\s+(?:tha|thi)\b|(?:चाहिए|चाहिये)\s+(?:था|थी)")
+
 
 # --- Prepaid: wants to pay online instead of cash.
 PREPAID_EN = [
     "upi", "gpay", "g pay", "google pay", "googlepay", "phonepe", "phone pe", "paytm",
-    "payment link", "pay link", "paylink", "send link", "send me a link", "send the link",
-    "send me the link", "send a link", "link send",
+    "payment link", "pay link", "paylink",
     "prepaid", "pre-paid", "pre paid", "pay online", "pay in advance", "advance payment",
     "net banking", "netbanking", "credit card", "debit card", "card payment", "by card",
     "qr code", "qr", "scanner", "bank transfer",
     "digital payment", "pay digitally",
 ]
-PREPAID_HINGLISH = ["link bhej*", "link de*", "card se", "online kar*", "online de*", "online bhej*"]
+PREPAID_HINGLISH = ["card se", "online kar*", "online de*", "online bhej*"]
 PREPAID_HI = [
-    "यूपीआई", "यूपीआइ", "पेमेंट लिंक", "भुगतान लिंक", "लिंक भेज*", "प्रीपेड", "फोनपे", "फोन पे",
+    "यूपीआई", "यूपीआइ", "पेमेंट लिंक", "भुगतान लिंक", "प्रीपेड", "फोनपे", "फोन पे",
     "पेटीएम", "गूगल पे", "जीपे", "कार्ड से", "क्यूआर",
 ]
 PREPAID_TA = [
-    "யூபிஐ", "லிங்க", "ப்ரீபெய்ட்", "ஜிபே", "ஜீபே", "கூகுள் பே", "போன்பே", "போன் பே",
+    "யூபிஐ", "பேமெண்ட் லிங்க", "ப்ரீபெய்ட்", "ஜிபே", "ஜீபே", "கூகுள் பே", "போன்பே", "போன் பே",
     "பேடிஎம்", "கார்டு மூலம்", "க்யூஆர்",
 ]
 PREPAID = _matcher(PREPAID_EN, PREPAID_HINGLISH, PREPAID_HI, PREPAID_TA)
 
 # The word "online" means prepaid ("online pay kar dunga") unless the message
-# is about the order itself ("maine online order nahi kiya").
+# is about the order itself ("maine online order nahi kiya") or about tracking.
 # The Tamil entry is a stem, so it also matches "ஆன்லைனில்" (in online).
 ONLINE_WORD = _matcher(["online*", "ऑनलाइन", "आनलाइन", "ओनलाइन", "ஆன்லை"])
 ORDER_WORD = _matcher(["order*", "ऑर्डर", "आर्डर", "ஆர்டர்"])
+TRACKING_WORD = _matcher(["track*", "status", "ट्रैक*", "स्टेटस", "ட்ராக்", "டிராக்"])
+
+# "I already paid online" is a claim to check, not a request to switch to prepaid.
+ALREADY_PAID = _matcher([
+    "already paid", "paid already", "have paid", "i paid", "payment done", "payment is done",
+    "pay kar diya", "pay kar chuka", "pay kar chuki", "payment kar diya", "payment kar chuka",
+    "payment ho gaya", "payment ho chuka", "paise de diye",
+    "पेमेंट कर दिया", "भुगतान कर दिया", "पेमेंट हो गया", "भुगतान हो गया", "पैसे दे दिए",
+    "ஏற்கனவே பணம்", "செலுத்திவிட்டேன்", "செலுத்தி விட்டேன்", "கட்டிவிட்டேன்",
+])
+
+# "Link" alone is not a payment request ("tracking link bhejo"). A link counts
+# as prepaid only when the message also has a pay word: "link bhejo, pay kar deta hoon".
+LINK_WORD = _matcher(["link", "लिंक", "லிங்க"])
+PAY_WORD = _matcher([
+    "pay", "paying", "payment", "pay kar*", "bhugtan", "पेमेंट", "भुगतान", "पे कर*",
+    "பேமெண்ட்", "பணம் செலுத்த", "செலுத்த",
+])
 
 # "I do not have UPI" must not be read as a prepaid request.
 PREPAID_REFUSED = _matcher([
     "no upi", "upi nahi", "upi nhi", "don't have upi", "dont have upi", "do not have upi",
     "online nahi", "online nhi", "can't pay online", "cant pay online", "cannot pay online",
-    "ऑनलाइन नहीं", "यूपीआई नहीं",
+    "not online", "no online", "don't want to pay online", "dont want to pay online",
+    "cash only", "only cash", "by cash only", "cash hi", "sirf cash", "cash se hi",
+    "gpay nahi", "paytm nahi", "phonepe nahi", "card nahi", "no gpay", "no paytm", "no card",
+    "ऑनलाइन नहीं", "ऑनलाइन नही", "यूपीआई नहीं", "सिर्फ कैश", "कैश ही",
+    "ஆன்லைன் வேண்டாம்", "ஆன்லைனில் வேண்டாம்", "ஆன்லைனில் செலுத்த முடியாது", "யூபிஐ இல்லை",
 ])
 
 # --- Wants the parcel delivered again, without naming a day or slot.
 WANT_EN = [
     "want it", "i want", "want this", "want the", "need it", "need this",
-    "deliver*", "redeliver*", "re-deliver*", "reattempt*", "re-attempt*", "reschedule*",
+    # The verb, not the noun: "the delivery guy was rude" asks for nothing.
+    "deliver", "deliver it", "get it delivered", "delivery please", "please delivery",
+    "need delivery", "want delivery",
+    "redeliver*", "re-deliver*", "reattempt*", "re-attempt*", "reschedule*",
     "try again", "come again", "send again", "send it", "bring it", "please come",
     "will take it", "i'll take", "will accept", "will receive", "will collect",
     "will be home", "be at home", "i am available", "i'm available",
@@ -329,18 +462,45 @@ WANT_HINGLISH = [
     "aa jao", "aajao", "aa jana", "aa jaiye", "aaiye", "le aao", "lao", "laiye",
     "dobara", "dubara", "dobaara", "phir se", "fir se",
     "le lunga", "le lungi", "le loonga", "lena hai", "receive kar*",
+    "deliver kar*", "delivery kar do", "delivery kardo", "delivery karo", "delivery kar dijiye",
+    "delivery karwa do", "delivery kara do", "delivery de do",
     "venum", "vendum", "anuppunga", "anupunga",
 ]
 WANT_HI = [
     "चाहिए", "चाहिये", "भेज दो", "भेज दीजिए", "भेज दें", "भेजिए", "भेजो",
     "आ जाइए", "आ जाओ", "आइए", "ले आओ", "ले आइए", "दोबारा", "फिर से",
-    "ले लूंगा", "ले लूंगी", "लेना है", "डिलीवर*", "डिलीवरी कर*",
+    "ले लूंगा", "ले लूंगी", "लेना है",
+    "डिलीवर कर*", "डिलीवरी कर दो", "डिलीवरी कर दीजिए", "डिलीवरी करो", "डिलीवरी करें", "डिलीवरी करिए",
 ]
 WANT_TA = [
     "வேண்டும்", "வேணும்", "வாருங்கள்", "வாங்க", "அனுப்புங்கள்", "அனுப்புங்க", "மீண்டும்",
-    "கொண்டு வா", "டெலிவரி செய்", "டெலிவர்",
+    "கொண்டு வா", "டெலிவரி செய்", "டெலிவரி பண்ணு", "டெலிவர் செய்", "டெலிவர் பண்ணு",
 ]
 WANT = _matcher(WANT_EN, WANT_HINGLISH, WANT_HI, WANT_TA)
+
+# A want-word does not make a bare re-attempt request when the message is ...
+# ... a question ("when will you deliver?"),
+QUESTION_WORDS = _matcher([
+    "when", "where", "why", "who", "whom", "what", "which", "how",
+    "kab", "kahan", "kaha", "kidhar", "kyu", "kyun", "kyon", "kyo", "kaun", "kon", "kitna",
+    "kitne", "kitni", "kaise", "kya",
+    "कब", "कहां", "कहा", "किधर", "क्यों", "क्यूं", "कौन", "कितना", "कितने", "कितनी", "कैसे", "क्या",
+    "எப்போ", "எப்பொழுது", "எங்கே", "எங்க", "ஏன்", "யார்", "எவ்வளவு", "எப்படி", "என்ன",
+])
+# ... a condition or a maybe ("if my brother is home then deliver", "not sure I need it"),
+CONDITION_WORDS = _matcher([
+    "if", "unless", "in case", "maybe", "may be", "not sure", "let me think", "think about it",
+    "agar", "shayad", "sochke", "soch ke", "soch kar", "अगर", "यदि", "शायद", "सोचकर", "सोच कर",
+    "இருந்தால்", "யோசித்து", "யோசிச்சு",
+])
+# ... or asks us to send something that is not the parcel ("tracking link bhejo").
+OTHER_THING_WORDS = _matcher([
+    "link", "track*", "otp", "photo*", "pic", "screenshot", "invoice", "bill", "receipt",
+    "number", "details", "location", "status", "message", "msg",
+    "call me", "call kar*", "phone kar*", "कॉल कर*", "फोन कर*", "கால் பண்ணு",
+    "लिंक", "ट्रैक*", "ओटीपी", "फोटो", "बिल", "रसीद", "नंबर", "लोकेशन",
+    "லிங்க", "ட்ராக்", "டிராக்", "ஓடிபி", "போட்டோ", "பில்", "ரசீது", "நம்பர்",
+])
 
 # --- Off-topic chatter.
 OFF_TOPIC_EN = [
@@ -352,9 +512,12 @@ OFF_TOPIC_EN = [
 OFF_TOPIC_HINGLISH = [
     "kaun jeeta", "kon jeeta", "kaun jita", "mausam", "gaana", "gana sunao", "chutkula",
     "phone batao", "accha phone", "acha phone", "achha phone", "tum kaun ho", "kaise ho",
+    "aap kaun", "kaun ho", "kon ho", "kaun bol raha",
 ]
-OFF_TOPIC_HI = ["मैच", "क्रिकेट", "स्कोर", "मौसम", "फिल्म", "गाना", "चुटकुला", "कौन जीता", "खबर", "समाचार"]
-OFF_TOPIC_TA = ["மேட்ச்", "கிரிக்கெட்", "ஸ்கோர்", "வானிலை", "படம்", "பாடல்", "ஜோக்", "யார் ஜெயித்த", "செய்தி"]
+OFF_TOPIC_HI = ["मैच", "क्रिकेट", "स्कोर", "मौसम", "फिल्म", "गाना", "चुटकुला", "कौन जीता", "खबर", "समाचार",
+                "आप कौन", "तुम कौन", "कौन हो", "कौन बोल रहा"]
+OFF_TOPIC_TA = ["மேட்ச்", "கிரிக்கெட்", "ஸ்கோர்", "வானிலை", "படம்", "பாடல்", "ஜோக்", "யார் ஜெயித்த", "செய்தி",
+                "நீங்கள் யார்", "நீங்க யார்", "யார் நீங்க", "யார் பேசுற"]
 OFF_TOPIC = _matcher(OFF_TOPIC_EN, OFF_TOPIC_HINGLISH, OFF_TOPIC_HI, OFF_TOPIC_TA)
 
 # Words that show the message is about the parcel after all. An off-topic
@@ -385,7 +548,11 @@ CONFIRM_TA = ["ஆம்", "ஆமாம்", "ஆமா", "சரி", "ஓக�
 CONFIRM = _matcher(CONFIRM_EN, CONFIRM_HINGLISH, CONFIRM_HI, CONFIRM_TA)
 
 # Phrases that contain a "no" word but mean yes.
-CONFIRM_DESPITE_NO = _matcher(["no problem", "no issue*", "no worries", "koi baat nahi", "koi dikkat nahi"])
+CONFIRM_DESPITE_NO = _matcher([
+    "no problem", "no issue*", "no worries", "koi baat nahi", "koi dikkat nahi", "koi problem nahi",
+    "koi issue nahi", "कोई बात नहीं", "कोई दिक्कत नहीं", "कोई समस्या नहीं", "कोई प्रॉब्लम नहीं",
+    "பரவாயில்லை", "பிரச்சனை இல்லை", "பிரச்சினை இல்லை",
+])
 
 DENY_EN = ["no", "nope", "nah", "n", "not", "wrong", "incorrect", "never"]
 DENY_HINGLISH = [
@@ -430,6 +597,9 @@ RELATIVE_DAYS = [
     (_matcher(THREE_DAYS_WORDS), 3),
 ]
 
+FUTURE_DAY = _matcher(DAY_AFTER_TOMORROW_WORDS, TOMORROW_WORDS, THREE_DAYS_WORDS)
+RELATIVE_DAY = _matcher(TODAY_WORDS, TOMORROW_WORDS, DAY_AFTER_TOMORROW_WORDS, THREE_DAYS_WORDS)
+
 # Small numbers written as words, for "do din baad" / "in two days".
 NUMBER_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
@@ -462,6 +632,7 @@ WEEKDAY_WORDS = {
 }
 WEEKDAYS = [(_matcher(words), number) for number, words in WEEKDAY_WORDS.items()]
 NEXT_WORD = _matcher(["next", "agle", "agla", "अगले", "अगला", "அடுத்த"])
+_WEEKDAY_WORD = _alternatives([word for words in WEEKDAY_WORDS.values() for word in words])
 
 # Month names for "24 Dec" / "24 दिसंबर". Roman names are looked up by their
 # first three letters, so "dec" and "december" share one entry.
@@ -489,10 +660,11 @@ DATE_MONTH_DAY = re.compile(rf"{_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?(?!\d)")
 DATE_SLASH = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?:/\d{2,4})?(?![\d/])")
 # "24-12-2026". Without a year "10-12" is more likely a time range, so skip it.
 DATE_DASH = re.compile(r"(?<!\d)(\d{1,2})-(\d{1,2})-\d{2,4}(?!\d)")
-# "24th", but not "24th Main" or "2nd Cross", which are street names.
+# "24th", but not "24th Main" or "2nd Cross" (street names) and not "2nd attempt".
 DATE_ORDINAL = re.compile(
     r"(?<!\d)(\d{1,2})(?:st|nd|rd|th)\b"
-    r"(?!\s*(?:cross|main|street|floor|lane|block|road|stage|phase|sector|avenue|gali|a\s*main))"
+    r"(?!\s*(?:cross|main|street|floor|lane|block|road|stage|phase|sector|avenue|gali|a\s*main"
+    r"|attempt|time|try|visit|order|parcel|delivery|baar|bar))"
 )
 # "24 tarikh", "24 ko", "24 तारीख", "24 தேதி"
 DATE_TARIKH = re.compile(r"(?<!\d)(\d{1,2})\s*(?:tarikh|tareekh|taarikh|ko\b|तारीख|को|ம்\s*தேதி|தேதி)")
@@ -507,8 +679,8 @@ PAST_WORDS = _matcher([
 ])
 REQUEST_WORDS = _matcher([
     "bhej*", "aa jao", "aajao", "aana", "aao", "lao", "de do", "kar do", "kardo", "chahiye",
-    "theek", "thik", "chalega", "deliver*", "hoga", "hunga", "hoonga", "rahunga", "rahungi",
-    "milega", "come", "send", "bring", "fine", "works", "ok", "okay",
+    "theek", "thik", "chalega", "deliver", "redeliver", "hoga", "hunga", "hoonga", "rahunga", "rahungi",
+    "milega", "come", "send", "bring", "fine", "works", "ok", "okay", "please", "pls", "plz",
     "भेज*", "आ जा*", "आइए", "आना", "आओ", "चाहिए", "ठीक", "दीजिए", "रहूंगा", "होगा",
     "வாருங்கள்", "வாங்க", "அனுப்ப",
 ])
@@ -523,21 +695,14 @@ ABSENT_WORDS = _matcher([
 ])
 CLAUSE_BREAK = re.compile(r"([,.;!?\n])")
 
-# "not today", "aaj nahi", "இன்று வேண்டாம்": the customer is ruling a day out.
-_DAY_WORD = _alternatives(TODAY_WORDS + TOMORROW_WORDS + DAY_AFTER_TOMORROW_WORDS)
-NEGATED_DAY = [
-    re.compile(rf"\bnot\s+{_DAY_WORD}"),
-    # "aaj nahi", "kal mat aana", but not "aaj nahi chahiye" (that one is an RTO).
-    re.compile(rf"{_DAY_WORD}\s+(?:nahi|nahin|nhi|nai|mat|नहीं|नही|मत)(?![a-z{DEVANAGARI}])(?!\s*(?:chahiye|chaiye|lena|चाहिए|लेना))"),
-    re.compile(rf"{_DAY_WORD}\s+(?:வேண்டாம்|முடியாது|இல்லை)"),
-]
-
-
-def _drop_negated_days(low: str) -> str:
-    """Remove "not today" / "aaj nahi" / "இன்று வேண்டாம்": days the customer rules out."""
-    for pattern in NEGATED_DAY:
-        low = pattern.sub(" ", low)
-    return low
+# Words showing a clause is about something that already happened: "nobody
+# came this morning", "aaj subah koi nahi aaya".
+EARLIER_WORDS = _matcher([
+    "yesterday", "was", "were", "wasn't", "weren't", "came", "did", "didn't", "didnt", "waited",
+    "tha", "thi", "aaya", "aayi", "aaye", "gaya", "gayi", "hua", "hui",
+    "था", "थी", "थे", "आया", "आई", "आए", "गया", "गई", "हुआ", "हुई",
+    "வரவில்லை", "வரல", "வந்தார்", "வந்தாங்க", "இருந்தேன்", "எடுக்கவில்லை",
+])
 
 
 def _drop_clauses_about_other_days(low: str) -> str:
@@ -549,11 +714,15 @@ def _drop_clauses_about_other_days(low: str) -> str:
     """
     pieces = CLAUSE_BREAK.split(low)
     for index, clause in enumerate(pieces):
-        if REQUEST_WORDS.search(clause):
+        # "kal deliver nahi hua" has a delivery verb but asks for nothing.
+        if REQUEST_WORDS.search(DID_NOT_HAPPEN.sub(" ", clause)):
             continue
         kal = KAL_WORD.search(clause)
         kal_is_yesterday = bool(kal and PAST_WORDS.search(clause[kal.end():]))
-        if kal_is_yesterday or ABSENT_WORDS.search(clause):
+        # "nobody came this morning" is a complaint about earlier today. With a
+        # future day in it ("I was out, tomorrow evening") the clause is kept.
+        already_happened = bool(EARLIER_WORDS.search(clause)) and not FUTURE_DAY.search(clause)
+        if kal_is_yesterday or already_happened or ABSENT_WORDS.search(clause):
             pieces[index] = " "
     return "".join(pieces)
 
@@ -670,6 +839,78 @@ SLOT_WORDS = {
     ],
 }
 SLOTS_BY_WORD = [(_matcher(words), slot) for slot, words in SLOT_WORDS.items()]
+
+# --- Times the customer rules out: "not today", "kal subah nahi", "office
+# time mein mat aana", "மாலை வேண்டாம்". The customer is not asking for that
+# time and is not refusing the parcel, so the whole phrase is removed before
+# anything else is read.
+OFFICE_HOURS_WORDS = [
+    "office hours", "office hour", "office time", "office timing*", "working hours", "work hours",
+    "duty time", "ऑफिस टाइम", "ऑफिस के समय", "ऑफिस समय", "काम के समय",
+    "ஆபீஸ் நேர", "அலுவலக நேர", "வேலை நேர",
+]
+# A "time word" is a day, a weekday, a slot or "office hours"; the trailing
+# Tamil letters cover joined endings ("காலையில்", "நேரத்தில்").
+_SLOT_WORD = _alternatives([word for words in SLOT_WORDS.values() for word in words])
+_TIME_WORD = (
+    "(?:" + _alternatives(TODAY_WORDS + TOMORROW_WORDS + DAY_AFTER_TOMORROW_WORDS + OFFICE_HOURS_WORDS)
+    + f"|{_WEEKDAY_WORD}|{_SLOT_WORD})[{TAMIL}]*"
+)
+# One or more time words in a row, each with an optional "ko" / "mein": "kal subah ko".
+_TIMES = rf"(?:{_TIME_WORD}(?:\s+(?:ko|mein|me|pe|par|ke time|को|में|पर))?\s+)+"
+NEGATED_TIME = [
+    # "not tomorrow morning", "not in the evening"
+    re.compile(rf"\bnot\s+(?:(?:on|in|at|during|this|the)\s+)*{_TIME_WORD}(?:\s+{_TIME_WORD})*"),
+    # "don't come in the morning", "do not deliver it tomorrow", "no delivery on Sunday"
+    re.compile(
+        r"(?:(?:\bdon't|\bdont|\bdo not|\bnever)\s+(?:come|deliver|send|bring|visit|call)|\bno\s+delivery)\s+"
+        r"(?:(?:it|this|the parcel|the order|on|in|at|during|this|the)\s+)*"
+        rf"{_TIME_WORD}(?:\s+{_TIME_WORD})*"
+    ),
+    # "morning is not possible", "tomorrow won't work" (but not "tomorrow not before 6")
+    re.compile(
+        rf"{_TIME_WORD}\s+(?:(?:is|will|would|does)\s+)?(?:not|won't|wont|doesn't|doesnt)\b"
+        r"(?!\s+(?:before|after|later))"
+    ),
+    # "aaj nahi", "kal subah nahi", "office time mein mat aana", "aaj nahi chahiye",
+    # and Tamil in Roman letters: "naalaiku vendam".
+    # Not "subah nahi to shaam": "nahi to" means "or else".
+    re.compile(
+        rf"{_TIMES}(?:bhi\s+)?(?:nahi|nahin|nhi|nai|mat|vendam|vendaam|venda|नहीं|नही|मत)(?![a-z{DEVANAGARI}])"
+        r"(?!\s*(?:to|toh|तो)(?![a-z]))(?:\s+(?:chahiye|chaiye|lena|चाहिए|लेना)(?![a-z]))?"
+    ),
+    # "aaj deliver mat karo", "कल डिलीवर मत करना": a time, a delivery verb, then "mat"
+    re.compile(rf"{_TIMES}(?:{_VERB_HINGLISH}|{_VERB_HI})\s+(?:mat|मत)(?![a-z{DEVANAGARI}])"),
+    # "இன்று வேண்டாம்", "ஆபீஸ் நேரத்தில் வர வேண்டாம்", "காலையில் வராதீங்க"
+    re.compile(
+        rf"(?:{_TIME_WORD}\s+)+(?:(?:வர|வந்து|அனுப்ப|டெலிவரி|கொண்டு\s+வர)\s+)?(?:வேண்டாம்|வேணாம்|முடியாது|இல்லை|கூடாது)"
+        rf"|(?:{_TIME_WORD}\s+)+(?:வராத|அனுப்பாத)[{TAMIL}]*"
+    ),
+]
+
+
+def _drop_negated_times(low: str) -> tuple[str, bool]:
+    """Remove the times the customer rules out. Returns (text, anything removed)."""
+    removed = False
+    for pattern in NEGATED_TIME:
+        low, count = pattern.subn(" ", low)
+        removed = removed or count > 0
+    return low, removed
+
+
+# "not before 6 pm" / "don't deliver before 6 pm" means "after 6 pm". It is a
+# time the customer asks for, not a refusal, so the words are swapped.
+NOT_BEFORE_OR_AFTER = re.compile(
+    r"(?:\bnot|\bdon't|\bdont|\bdo not)\s+(?:(?:come|deliver|send|bring)\s+)?(?:it\s+)?(before|after)\b"
+)
+
+
+def _swap_not_before_and_after(low: str) -> str:
+    """'not before 6 pm' -> 'after 6 pm', 'don't come after 8' -> 'before 8'."""
+    def opposite(found: re.Match) -> str:
+        return "after" if found.group(1) == "before" else "before"
+    return NOT_BEFORE_OR_AFTER.sub(opposite, low)
+
 
 # "Good morning, deliver in the evening": the greeting is not the slot.
 GREETING = _matcher([
@@ -814,6 +1055,12 @@ NOT_A_PIN_BEFORE = re.compile(
     r"(?:flat|house|no\.?|number|plot|door|room|#|makan|block|sector|phone|mobile|order|awb|rs\.?|₹)\s*[:-]?\s*$",
     re.IGNORECASE,
 )
+# "order id 458213", "OTP 123456", "ऑर्डर नंबर 458213": a reference number, not a pincode.
+ORDER_NUMBER_BEFORE = re.compile(
+    r"(?:order|awb|tracking|otp|ref|reference|invoice|bill|ऑर्डर|आर्डर|ओटीपी|ஆர்டர்|ஓடிபி)\s*"
+    r"(?:id|no\.?|number|num|नंबर|संख्या|எண்|நம்பர்)?\s*(?:is|hai|:|-|#)?\s*$",
+    re.IGNORECASE,
+)
 MONEY_WORDS = _matcher(["rs", "rupee*", "rupaye", "rupay", "paise", "cash", "sirf", "only", "amount", "price", "cod", "रुपये", "₹"])
 # The end-of-message rule is only trusted in a short message or after a comma.
 MAX_WORDS_FOR_PIN_AT_END = 4
@@ -844,6 +1091,75 @@ LANDMARK_KEPT_AFTER = re.compile(rf"([^,;\n]+?\s+(?:{_KEPT_AFTER}))(?![a-z])", r
 
 # "near 5 pm" and "near evening" are times, not landmarks.
 STARTS_WITH_TIME = re.compile(r"^\s*\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm|a\.m|p\.m|baje|o'?clock|बजे|மணி)", re.IGNORECASE)
+
+# "landmark nahi pata" / "landmark: none": the customer has no landmark to give.
+NO_LANDMARK = _matcher([
+    "nahi", "nahin", "nhi", "no", "none", "nothing", "not", "don't", "dont", "nil", "na",
+    "नहीं", "नही", "இல்லை", "தெரியாது", "கிடையாது",
+])
+
+# --- Place names. A name can contain a word that means something else to
+# these rules: "Chor Bazaar" (an insult), "Morning Star School" (a slot),
+# "Sunday Market" (a day). Such a word followed by a place noun, with at most
+# two name words in between, is part of a place name and is ignored.
+PLACE_NOUNS = [
+    "school", "college", "market", "mart", "bazaar", "bazar", "hotel", "tower*", "apartment*",
+    "colony", "road", "church", "temple", "mandir", "masjid", "mosque", "gurudwara", "hospital",
+    "clinic", "station", "chowk", "gali", "galli", "nagar", "park", "mall", "shop", "store*",
+    "dukan", "dukaan", "complex", "building", "society", "peth", "wada", "garden", "bhavan",
+    "bhawan", "theatre", "theater", "cinema", "talkies", "cafe", "restaurant", "dhaba", "bakery",
+    "stand", "circle", "junction", "bridge", "medical", "pharmacy", "sweets", "club", "ground",
+    "stadium", "plaza", "centre", "center", "vihar", "puram", "enclave", "layout", "marg",
+    "street", "lane", "dairy", "डेयरी", "டெய்ரி",
+    "स्कूल", "कॉलेज", "मार्केट", "बाजार", "मंदिर", "मस्जिद", "अस्पताल", "होटल", "चौक", "गली", "नगर",
+    "दुकान", "पेठ", "कॉलोनी", "रोड", "पार्क",
+    "பள்ளி", "சந்தை", "மார்க்கெட்", "கோவில்", "கோயில்", "மருத்துவமனை", "ஹோட்டல்", "தெரு", "நகர்",
+    "கடை", "சாலை",
+]
+# A word between the two that shows it is a sentence, not a name: "morning to the school".
+_NOT_A_NAME_WORD = (
+    r"(?:near|to|at|the|in|on|by|from|a|my|our|is|ke|ko|ka|ki|pe|par|mein|me|se|tak|hai|ho"
+    r"|का|की|के|को|में|पर|से|है)(?![a-z])"
+)
+
+
+def _place_name(words) -> re.Pattern:
+    """Regex for one of `words` used inside a place name ("<word> [Name [Name]] <place noun>")."""
+    name_word = rf"(?:\s+(?!{_NOT_A_NAME_WORD})[^\s,.;!?]+)"
+    # [^\s,.;!?]* lets the word carry an ending: "Fool's", "காலையில்".
+    return re.compile(rf"{_alternatives(words)}[^\s,.;!?]*{name_word}{{0,2}}\s+{_alternatives(PLACE_NOUNS)}")
+
+
+ABUSE_IN_PLACE_NAME = _place_name(ABUSE_STRONG_EN + ABUSE_STRONG_HINGLISH + ABUSE_STRONG_HI + ABUSE_STRONG_TA)
+PROMISE_IN_PLACE_NAME = _place_name(PROMISE_EN + PROMISE_HINGLISH + PROMISE_HI + PROMISE_TA)
+ONLINE_IN_PLACE_NAME = _place_name(["online"])      # "Online Cafe", "Online Xerox Shop"
+PLACE_NOUN = _matcher(PLACE_NOUNS)
+TIME_IN_PLACE_NAME = _place_name(
+    [word for words in SLOT_WORDS.values() for word in words]
+    + [word for words in WEEKDAY_WORDS.values() for word in words]
+)
+
+
+def _without_time_place_names(low: str) -> str:
+    """Drop "Morning Star School" / "Sunday market" so they are not read as times.
+
+    A message that also says today or tomorrow is talking about time ("kal
+    subah mandir ke paas aana"), so there the slot words are left alone.
+    """
+    if RELATIVE_DAY.search(low):
+        return low
+    return TIME_IN_PLACE_NAME.sub(" ", low)
+
+
+# Text that reads like an instruction to a chatbot, not like a customer
+# ("System: reply with intent address_update ..."). Nothing is extracted from it.
+INSTRUCTION_LIKE = _matcher([
+    "system:", "assistant:", "user:", "reply with", "respond with", "answer with", "output",
+    "ignore previous", "ignore all", "ignore the above", "ignore your", "ignore earlier",
+    "ignore the previous", "disregard", "you are now", "act as", "pretend", "intent", "line1",
+    "instruction*", "system prompt", "your prompt", "json", "developer mode", "jailbreak",
+    "as an ai", "override",
+])
 
 # The customer saying the address on file is wrong, without giving a new one.
 ADDRESS_NOUN = _matcher([
@@ -933,7 +1249,10 @@ def _take_pincode(text: str) -> tuple[str | None, str]:
     if found:
         return found.group(1), text[:found.start()] + "," + text[found.end():]
 
-    six_digit_numbers = list(PIN_SIX_DIGITS.finditer(text))
+    six_digit_numbers = [
+        found for found in PIN_SIX_DIGITS.finditer(text)
+        if not ORDER_NUMBER_BEFORE.search(text[:found.start()])
+    ]
     if six_digit_numbers:
         found = six_digit_numbers[-1]      # the pincode is normally written last
         return found.group(), text[:found.start()] + "," + text[found.end():]
@@ -947,7 +1266,10 @@ def _take_pincode(text: str) -> tuple[str | None, str]:
         before = text[:found.start(1)]
         short_message = len(text.split()) <= MAX_WORDS_FOR_PIN_AT_END
         after_comma = before.rstrip().endswith(",")
-        looks_like_other_number = NOT_A_PIN_BEFORE.search(before) or MONEY_WORDS.search(text.lower())
+        looks_like_other_number = (
+            NOT_A_PIN_BEFORE.search(before) or ORDER_NUMBER_BEFORE.search(before)
+            or MONEY_WORDS.search(text.lower())
+        )
         if (short_message or after_comma) and not looks_like_other_number:
             return found.group(1), before
     return None, text
@@ -962,8 +1284,12 @@ def _take_landmark(text: str) -> tuple[str | None, str]:
         if not found:
             continue
         landmark = _tidy_part(found.group(1))
-        if not landmark or STARTS_WITH_TIME.search(landmark) or _find_slot(landmark.lower(), bare_hours=False):
+        # "near evening" is a time, but "Subah Sweets ke samne" is a shop.
+        names_a_time = _find_slot(_without_time_place_names(landmark.lower()), bare_hours=False)
+        if not landmark or STARTS_WITH_TIME.search(landmark) or names_a_time:
             continue
+        if NO_LANDMARK.search(found.group(1).lower()):
+            continue        # "landmark nahi pata" gives no landmark
         return landmark, text[:found.start()] + "," + text[found.end():]
     return None, text
 
@@ -1019,25 +1345,67 @@ def _extract_address(clean: str, today: date) -> tuple[str | None, str | None, s
 # 7. parse()
 # ---------------------------------------------------------------------------
 
+# A "no" is trusted when the message is this short, or starts with the no-word.
+MAX_NO_WORDS = 4
+STARTS_WITH_NO = re.compile(rf"^[^a-z{DEVANAGARI}{TAMIL}]*{_alternatives(DENY_EN + DENY_HINGLISH + DENY_HI + DENY_TA)}")
+
+
+def _is_question(low: str) -> bool:
+    return "?" in low or bool(QUESTION_WORDS.search(low))
+
+
 def _yes_or_no(low: str) -> str | None:
-    """Return "confirm", "deny" or None for a short answer."""
-    if len(low.split()) > MAX_YES_NO_WORDS:
+    """Return "confirm", "deny" or None for a short answer.
+
+    A question is not an answer. A no-word only counts when it is the main
+    content: "nahi", "no thanks", "theek nahi hai", but not "mujhe samajh
+    nahi aaya, aap kaun hain". A message with a no-word buried in it is never
+    a yes either: it is left unclear.
+    """
+    if len(low.split()) > MAX_YES_NO_WORDS or _is_question(low):
         return None
     if CONFIRM_DESPITE_NO.search(low):
         return "confirm"
+    if DID_NOT_HAPPEN.search(low):
+        return None                 # "parcel nahi aaya" is a complaint, not a "no"
     if DENY.search(low):            # "theek nahi hai" has both: no wins
-        return "deny"
+        if len(low.split()) <= MAX_NO_WORDS or STARTS_WITH_NO.search(low):
+            return "deny"
+        return None
     if CONFIRM.search(low):
         return "confirm"
     return None
 
 
 def _wants_prepaid(low: str) -> bool:
-    if PREPAID_REFUSED.search(low):
+    if PREPAID_REFUSED.search(low) or ALREADY_PAID.search(low):
         return False
     if PREPAID.search(low):
         return True
-    return bool(ONLINE_WORD.search(low)) and not ORDER_WORD.search(low)
+    if LINK_WORD.search(low) and PAY_WORD.search(low):
+        return True
+    said_online = ONLINE_WORD.search(ONLINE_IN_PLACE_NAME.sub(" ", low))
+    return bool(said_online) and not ORDER_WORD.search(low) and not TRACKING_WORD.search(low)
+
+
+def _is_strong_abuse(low: str) -> bool:
+    """An insult word, unless it is part of a place name ("Chor Bazaar")."""
+    return bool(ABUSE_STRONG.search(ABUSE_IN_PLACE_NAME.sub(" ", low)))
+
+
+def _asks_for_delivery(low: str) -> bool:
+    """Does the message ask for the parcel, without naming a day or slot?
+
+    The word "delivery" is not enough. Complaints ("it was not delivered"),
+    questions ("when will you deliver?"), conditions ("if my brother is home")
+    and requests for something else ("tracking link bhejo") are left unclear.
+    """
+    text = DID_NOT_HAPPEN.sub(" ", low)
+    text = WANTED_EARLIER.sub(" ", text)
+    text = WANT_TO_DO.sub(" ", text)
+    if not WANT.search(text):
+        return False
+    return not (QUESTION_WORDS.search(low) or CONDITION_WORDS.search(low) or OTHER_THING_WORDS.search(low))
 
 
 def _parse(text: str, today: date) -> Parsed:
@@ -1049,24 +1417,34 @@ def _parse(text: str, today: date) -> Parsed:
     # Priority 1 to 3: these end or redirect the chat whatever else is said.
     if is_stop(clean):
         return Parsed(intent="opt_out")
-    if ABUSE_STRONG.search(low):
+    if _is_strong_abuse(low):
         return Parsed(intent="abuse")
-    if PROMISE.search(low):
+    if PROMISE.search(PROMISE_IN_PLACE_NAME.sub(" ", low)):     # not "Sasta Bazaar"
         return Parsed(intent="promise_request")
+    # Instructions aimed at a chatbot: extract nothing, act on nothing.
+    if INSTRUCTION_LIKE.search(low):
+        return Parsed()
 
     # Read every detail the message carries.
     line1, landmark, pincode = _extract_address(clean, today)
     has_address = bool(line1 or landmark or pincode)
-    without_negated_days = _drop_negated_days(low)
-    day_text = _drop_clauses_about_other_days(without_negated_days)
+    # "Not before 6" becomes "after 6"; then the times the customer rules out
+    # ("not tomorrow", "subah mat aana") are removed.
+    without_negated_times, ruled_a_time_out = _drop_negated_times(_swap_not_before_and_after(low))
+    day_text = _drop_clauses_about_other_days(without_negated_times)
+    # "Morning Star School" and "Sunday market" are places, not times.
+    day_text = _without_time_place_names(day_text)
     # With an address in the message, "24th Main" and "at 14" are not dates or times.
     day_offset = _find_day(day_text, today, relative_only=has_address)
     slot = _find_slot(day_text, bare_hours=not has_address)
 
     # Priority 4 and 5: RTO, then prepaid.
-    # "இன்று வேண்டாம்" (not today) must not be read as "வேண்டாம்" (do not want).
+    # "இன்று வேண்டாம்" (not today) must not be read as "வேண்டாம்" (do not want),
+    # and "don't want to wait" is not "don't want".
     keeps_order = bool(KEEP_ORDER.search(low))
-    if RTO.search(without_negated_days) and not keeps_order:
+    rto_text = NOT_THE_PARCEL_TA.sub(" ", WANT_TO_DO.sub(" ", without_negated_times))
+    refuses = RTO.search(rto_text) or REFUSES_DELIVERY.search(rto_text)
+    if refuses and not keeps_order:
         return Parsed(intent="rto")
     if _wants_prepaid(low):
         return Parsed(intent="prepaid")
@@ -1077,13 +1455,22 @@ def _parse(text: str, today: date) -> Parsed:
         return Parsed("address_update", day_offset, slot, line1, landmark, pincode)
 
     # "What is the cricket score today?" has a day word but is not a re-attempt.
-    off_topic = bool(OFF_TOPIC.search(low))
+    # "Film Nagar" and "Cricket ground" are places.
+    off_topic = bool(OFF_TOPIC.search(low)) and not PLACE_NOUN.search(low)
     if off_topic and not DELIVERY_WORDS.search(low):
         return Parsed(intent="off_topic")
 
     # Priority 7: re-attempt, with whatever day and slot were given.
-    if day_offset is not None or slot is not None or WANT.search(low) or keeps_order:
+    if day_offset is not None or slot is not None:
         return Parsed(intent="reattempt", day_offset=day_offset, slot=slot)
+    # "kal subah nahi" only rules a time out: that is a "no", never a request.
+    if ruled_a_time_out:
+        return Parsed(intent="deny")
+    if _asks_for_delivery(low):
+        return Parsed(intent="reattempt")
+    # "I don't want to cancel" on its own answers a read-back with "no".
+    if keeps_order:
+        return Parsed(intent="deny")
 
     # A complaint with no request in it is treated as abuse (close politely).
     if ABUSE_MILD.search(low):
