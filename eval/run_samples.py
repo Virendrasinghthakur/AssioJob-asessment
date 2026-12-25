@@ -153,7 +153,7 @@ async def main() -> None:
             try:
                 return sample, await run_one(sample, sessions)
             except Exception as exc:                    # a crash counts as a wrong answer
-                return sample, (False, f"crashed: {type(exc).__name__}: {str(exc).splitlines()[0][:200]}", False)
+                return sample, (False, f"crashed: {type(exc).__name__}: {(str(exc).splitlines() or [''])[0][:200]}", False)
 
     results = await asyncio.gather(*(guarded(s) for s in samples))
 

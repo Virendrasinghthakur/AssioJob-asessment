@@ -24,6 +24,7 @@ export type ConversationState =
   | "opted_out";
 
 export type Outcome =
+  | "superseded" // closed because a newer conversation was started for the same shipment
   | "reattempt"
   | "address_update"
   | "prepaid"

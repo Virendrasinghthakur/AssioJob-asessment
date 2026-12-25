@@ -317,7 +317,7 @@ async def test_brand_config_create_update_list_and_validation(session_factory):
         await http.put("/api/ops/brand-config/boAt", json={
             "tone": "friendly", "allowed_actions": ["prepaid"], "languages": ["en", "hinglish"]})
         listed = (await http.get("/api/ops/brand-config")).json()["data"]
-        assert [(row["brand"], row["tone"]) for row in listed] == [("Wakefit", "friendly"), ("boAt", "friendly")]
+        assert [(row["brand"], row["tone"]) for row in listed] == [("boAt", "friendly"), ("Wakefit", "friendly")]
 
         good = {"tone": "formal", "allowed_actions": ["rto"], "languages": ["en"]}
         for change in ({"tone": "rude"}, {"allowed_actions": ["refund"]}, {"languages": []}, {"languages": ["fr"]}):

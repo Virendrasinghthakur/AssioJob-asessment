@@ -449,7 +449,9 @@ def _in_standard_order(chosen: list[str], standard: tuple[str, ...]) -> list[str
 
 @router.get("/brand-config")
 async def list_brand_config(session: AsyncSession = Depends(get_session)) -> dict:
-    rows = await session.scalars(select(BrandConfig).order_by(BrandConfig.brand))
+    # Sort on the lower-cased name: plain ORDER BY depends on the database's collation,
+    # so "boAt" and "Wakefit" came out in a different order on Neon and on local Postgres.
+    rows = await session.scalars(select(BrandConfig).order_by(func.lower(BrandConfig.brand), BrandConfig.brand))
     return {"data": [_brand_config_dict(row) for row in rows]}
 
 
