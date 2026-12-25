@@ -130,6 +130,7 @@ def _list_conditions(state, reason_code, language, brand, q) -> list:
             Shipment.customer_name.icontains(q, autoescape=True),
             Shipment.awb.icontains(q, autoescape=True),
             Shipment.brand.icontains(q, autoescape=True),
+            Shipment.city.icontains(q, autoescape=True),     # the search box offers "name, AWB, city"
         ))
     return conditions
 

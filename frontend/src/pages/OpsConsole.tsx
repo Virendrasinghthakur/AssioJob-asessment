@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { IS_MOCK, eventsUrl, listConversations, type ListFilters } from "../api";
@@ -7,6 +7,9 @@ import { ConversationDetail } from "../components/ConversationDetail";
 import { ConversationList } from "../components/ConversationList";
 import { MetricsPanel } from "../components/MetricsPanel";
 import { SimulateNdr } from "../components/SimulateNdr";
+
+/** Shortest time between two reloads of the list and the metrics caused by live events. */
+const REFRESH_GAP_MS = 1000;
 
 /** Returns `value` after it has stopped changing for `ms`, so typing in a filter does not fire a request per key. */
 function useDebounced<T>(value: T, ms: number): T {
@@ -35,11 +38,32 @@ export default function OpsConsole() {
     refetchInterval: 30_000, // safety net in case the event stream drops
   });
 
-  // Live updates: the server names the conversation that changed; refetch what could show it.
-  const live = useEventSource<{ id: string }>(eventsUrl("/api/ops/events"), "conversation", ({ id }) => {
+  // Reloads the list and the metrics, but never while a reload is still running.
+  // While the server ingests a backlog it reports dozens of new conversations a minute.
+  // A reload per event would cancel the reload before it, and on a slow connection
+  // the list would never finish loading.
+  const refreshTimer = useRef<number | null>(null);
+  const refreshListAndMetrics = () => {
+    refreshTimer.current = null;
+    const running = queryClient.isFetching({ queryKey: ["conversations"] }) + queryClient.isFetching({ queryKey: ["metrics"] });
+    if (running > 0) {
+      refreshTimer.current = window.setTimeout(refreshListAndMetrics, REFRESH_GAP_MS); // look again shortly
+      return;
+    }
     queryClient.invalidateQueries({ queryKey: ["conversations"] });
     queryClient.invalidateQueries({ queryKey: ["metrics"] });
+  };
+  // Stop a waiting timer when the page is left.
+  useEffect(() => () => {
+    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
+  }, []);
+
+  // Live updates: the server names the conversation that changed; refetch what could show it.
+  const live = useEventSource<{ id: string }>(eventsUrl("/api/ops/events"), "conversation", ({ id }) => {
+    // The open conversation reloads at once (events for other conversations match no query).
     queryClient.invalidateQueries({ queryKey: ["conversation", id] });
+    // The list and the metrics reload once for a burst of events.
+    if (refreshTimer.current === null) refreshTimer.current = window.setTimeout(refreshListAndMetrics, REFRESH_GAP_MS);
   });
 
   const onSimulated = (id: string) => {

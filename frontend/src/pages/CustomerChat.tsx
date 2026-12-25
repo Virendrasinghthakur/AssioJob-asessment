@@ -41,12 +41,16 @@ export default function CustomerChat() {
 
   const send = useMutation({
     mutationFn: (body: string) => sendChatMessage(conversationId, body),
-    onSuccess: async (result) => {
+    onSuccess: (result) => {
       addMessages(result.messages);
       // The reply does not include the customer's saved message or the new state, so reload both.
-      await queryClient.invalidateQueries({ queryKey: chatKey });
+      // Not awaited: the reload takes a few seconds on a slow connection, and until it ended the
+      // send button stayed locked, so a quick "yes" typed after the agent's question was ignored.
+      // The greyed copy stays on screen until the reload brings the saved one (see `showPending`).
+      queryClient.invalidateQueries({ queryKey: chatKey });
     },
-    onSettled: () => setPending(null),
+    // Not sent: remove the greyed copy (the text goes back into the box, see `submit`).
+    onError: () => setPending(null),
   });
 
   const submit = (event: React.FormEvent) => {

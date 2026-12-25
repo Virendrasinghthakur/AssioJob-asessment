@@ -14,7 +14,9 @@ const queryClient = new QueryClient({
       // server is unreachable. Real errors (404, 422...) fail fast.
       retry: (failureCount, error) => (isServerAsleep(error) ? failureCount < 8 : failureCount < 1),
       retryDelay: (attempt) => Math.min(2000 * (attempt + 1), 10_000),
-      refetchOnWindowFocus: false,
+      // Live streams are closed while a tab is in the background (see useEventSource),
+      // so reload when the person comes back to the tab.
+      refetchOnWindowFocus: true,
     },
   },
 });

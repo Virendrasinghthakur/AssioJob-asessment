@@ -50,7 +50,7 @@ async def seed(session_factory) -> None:
         for number, (cid, brand, reason, name, language, state, outcome, resolved, last) in enumerate(SEED, start=1):
             awb = f"DLVB000{number}"
             session.add(Shipment(awb=awb, brand=brand, reason_code=reason, customer_name=name,
-                                 customer_phone=PHONE, city="Mumbai", tms_api_key="k"))
+                                 customer_phone=PHONE, city="Pune" if cid == "c2" else "Mumbai", tms_api_key="k"))
             await session.flush()       # the shipment must exist before the conversation points at it
             session.add(Conversation(
                 id=cid, awb=awb, state=state, language=language, outcome=outcome, tms_api_key="k",
@@ -101,6 +101,7 @@ async def test_list_sort_filters_and_pagination(session_factory):
         assert await ids(http, "?q=dlvb0003") == ["c3"]                   # AWB
         assert await ids(http, "?q=priya") == ["c2"]                      # customer name
         assert await ids(http, "?q=BOAT") == ["c2", "c5"]                 # brand
+        assert await ids(http, "?q=pune") == ["c2"]                       # city
         assert await ids(http, "?q=%25") == []                            # a typed % is not a wildcard
         assert await ids(http, "?state=closed&brand=wakefit") == ["c1"]
 
