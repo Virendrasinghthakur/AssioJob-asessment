@@ -13,7 +13,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import config, events
-from app.agent import machine
+from app.agent import machine, templates
 from app.api.chat import MessageRequest, clean_text, load_conversation, load_messages, sse_response
 from app.db import get_session
 from app.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent, TmsWrite
@@ -398,6 +398,34 @@ async def ops_events() -> StreamingResponse:
 
 
 # ---------------------------------------------------------------------------
+# Invite: the text that carries the chat link to the customer
+# ---------------------------------------------------------------------------
+
+@router.post("/conversations/{conversation_id}/invite")
+async def prepare_invite(conversation_id: str, session: AsyncSession = Depends(get_session)) -> dict:
+    """The invite text with the chat link, in the conversation's language.
+
+    We only prepare the text; a person on the desk sends it. There is no SMS or
+    WhatsApp account behind this, so the timeline says "prepared", never "sent".
+    """
+    conversation = await load_conversation(session, conversation_id)
+    if conversation.opted_out:
+        raise HTTPException(status_code=409, detail="This customer has opted out and must not be contacted")
+    if conversation.state == "closed":
+        raise HTTPException(status_code=409, detail="This conversation is closed, so there is nothing to invite the customer to")
+
+    shipment = await session.get(Shipment, conversation.awb)
+    link = f"{config.CHAT_BASE_URL}/chat/{conversation.id}"
+    text = templates.render("chat_invite", conversation.language, brand=shipment.brand or "", link=link)
+    guard.check_outgoing(text)
+
+    session.add(TimelineEvent(awb=conversation.awb, type="chat_invite_prepared", detail={}))
+    await session.commit()
+    events.publish_conversation_changed(conversation.id)
+    return {"text": text, "link": link}
+
+
+# ---------------------------------------------------------------------------
 # Simulate an NDR (demo button)
 # ---------------------------------------------------------------------------
 
@@ -445,6 +473,14 @@ def _check_brand_config(body: BrandConfigRequest) -> None:
 def _in_standard_order(chosen: list[str], standard: tuple[str, ...]) -> list[str]:
     """Drop duplicates and store the values in one fixed order."""
     return [value for value in standard if value in chosen]
+
+
+@router.get("/brands")
+async def list_brands(session: AsyncSession = Depends(get_session)) -> dict:
+    """Every brand that has a shipment. Settings are looked up by the exact name,
+    so the settings page offers these instead of a free text box."""
+    names = await session.scalars(select(Shipment.brand).where(Shipment.brand.is_not(None)).distinct())
+    return {"data": sorted((name for name in names if name), key=str.lower)}
 
 
 @router.get("/brand-config")

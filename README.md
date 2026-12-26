@@ -52,7 +52,7 @@ flowchart LR
 | `backend/app/safety/` | `pii.py` (masking), `guard.py` (no money promises) |
 | `backend/app/api/` | `eval.py` (grader hooks), `chat.py`, `ops.py`, `webhook.py` |
 | `backend/app/jobs.py` | poller, one reminder, hand-over to the desk; APScheduler inside the web process |
-| `frontend/src/` | `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx` (React, Vite, TanStack Query, Tailwind, SSE) |
+| `frontend/src/` | `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx`, `pages/BrandSettings.tsx` (React, Vite, TanStack Query, Tailwind, SSE) |
 | `eval/run_samples.py` | plays the 300 sample conversations and scores the outcomes |
 
 ## How one customer message is handled
@@ -174,14 +174,14 @@ Starting the backend starts the poller, which opens a conversation for every ope
 | `REMINDER_AFTER_MINUTES`, `HANDOFF_AFTER_MINUTES` | silence before the one reminder (30) and the hand-over (60) |
 | `POLL_INTERVAL_SECONDS` | time between sweeps of open NDRs (300) |
 | `OPS_CONTACT` | shown to the customer on a polite close |
-| `FRONTEND_ORIGIN` | allowed CORS origin; empty allows any |
+| `FRONTEND_ORIGIN` | allowed CORS origin (empty allows only localhost), and the base of the chat link in invites (empty means `http://localhost:5173`) |
 | `CHANNEL_COST_PER_CONVERSATION_INR`, `LLM_COST_PER_CALL_INR` | inputs to "cost per rescued shipment" |
 
 ## Tests and the sample harness
 
 ```bash
 cd backend
-pytest                                             # 1,608 tests
+pytest                                             # 1,629 tests
 PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
 # PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
 ```
@@ -220,7 +220,7 @@ A free Render service sleeps when idle, and the scheduler sleeps with it, so an 
 | Rules first, LLM only as fallback | A wrong intent can cause a wrong write; rules are testable and free | Vocabulary must be grown by hand |
 | Templates only, no generated replies | Nothing unreviewed reaches a customer; the guard can be proven over every template | Replies are stiff; tone support is minimal |
 | Confirm before every write | The courier is penalised for a wrong or double booking | One extra turn per conversation |
-| Web chat from a link, not WhatsApp | No third-party account; nothing to install | The customer must open the link |
+| Web chat from a link, not WhatsApp | No third-party account; nothing to install | A person must send the link, and the customer must open it |
 | Poller is the source of truth, webhook a speed-up | The TMS team said the webhook drops events | Up to one poll interval of delay if an event is dropped |
 | Scheduler inside the web process | One free service to run | Jobs stop if the service sleeps; single instance only |
 | Direct Gemini call instead of an agent framework | One readable function with a JSON schema | No tool use, which we do not need |
@@ -230,6 +230,8 @@ A free Render service sleeps when idle, and the scheduler sleeps with it, so an 
 ## Known gaps
 
 - The console and its API have no authentication. Phone numbers are masked on screen; addresses are shown.
+- The chat link is not sent automatically. "Invite customer" on the console prepares the message in the
+  customer's language, and a person sends it. Automatic sending needs an SMS or WhatsApp business account.
 - The webhook has no authentication. It takes only the AWB from the request and reads the event from
   the TMS. The real `ndr.created` payload has not been captured yet, so several shapes are accepted.
 - One conversation per AWB is guaranteed only within one process (no unique index).

@@ -53,6 +53,7 @@ Keys and their `{placeholders}`:
 
 | Key | Placeholders | Purpose |
 |---|---|---|
+| `chat_invite` | brand, link | Sent by the desk outside our chat: carries the chat link. No customer name. |
 | `opening_CUSTOMER_NOT_REACHABLE` | name, brand | First message, per reason code. Says who we are, what happened, asks what they need. |
 | `opening_ADDRESS_ISSUE` | name, brand | asks for house number, landmark, pincode |
 | `opening_FUTURE_DELIVERY_REQUESTED` | name, brand | asks which day and slot |
@@ -155,6 +156,10 @@ customer_name, customer_phone_masked, city, last_message, last_message_at, creat
 | POST | `/api/ops/conversations/{id}/takeover` | | `ConversationSummary` (human_takeover true; the agent stops replying) |
 | POST | `/api/ops/conversations/{id}/release` | | `ConversationSummary` |
 | POST | `/api/ops/conversations/{id}/messages` | `{text}` | `Message` (sender `ops`; only allowed during takeover) |
+| POST | `/api/ops/conversations/{id}/invite` | | `{text, link}` (prepares the invite, does not send it; 409 if closed or opted out) |
+| GET | `/api/ops/brands` | | `{data: string[]}` (every brand with a shipment) |
+| GET | `/api/ops/brand-config` | | `{data: BrandConfig[]}` (saved settings only) |
+| PUT | `/api/ops/brand-config/{brand}` | `{tone, allowed_actions, languages}` | `BrandConfig` = `{brand, tone, allowed_actions, languages}` |
 | GET | `/api/ops/metrics` | | see below |
 | GET | `/api/ops/events` | | SSE; event `conversation`, data = `{id}` whenever a conversation changes |
 | POST | `/api/ops/simulate-ndr` | `{reason_code, language}` | `{conversation_id, awb}` (creates a sandbox NDR and opens a conversation) |

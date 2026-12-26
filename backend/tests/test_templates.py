@@ -11,6 +11,7 @@ LANGUAGES = ("en", "hinglish", "hi", "ta")
 
 # The key table from docs/contracts.md, with the placeholders each key takes.
 CONTRACT = {
+    "chat_invite": {"brand", "link"},
     "opening_CUSTOMER_NOT_REACHABLE": {"name", "brand"},
     "opening_ADDRESS_ISSUE": {"name", "brand"},
     "opening_FUTURE_DELIVERY_REQUESTED": {"name", "brand"},

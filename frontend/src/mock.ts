@@ -3,11 +3,14 @@
 // `IS_MOCK` branches in api.ts.
 
 import type {
+  BrandConfig,
+  BrandSettings,
   ChatView,
   ConversationDetail,
   ConversationList,
   ConversationState,
   ConversationSummary,
+  Invite,
   Language,
   ListFilters,
   Message,
@@ -319,6 +322,29 @@ export function setTakeover(id: string, on: boolean): Promise<ConversationSummar
 
 export function sendOpsMessage(id: string, text: string): Promise<Message> {
   return delay(addMessage(find(id), "ops", text));
+}
+
+export function prepareInvite(id: string): Promise<Invite> {
+  const c = find(id);
+  const link = `${window.location.origin}/chat/${id}`;
+  c.timeline.push({ id: newId("evt"), type: "chat_invite_prepared", detail: null, created_at: new Date().toISOString() });
+  return delay({ link, text: `(Mock invite) We could not deliver your ${c.summary.brand} order. Please open this link: ${link}` });
+}
+
+const brandConfigs = new Map<string, BrandConfig>();
+
+export function listBrands(): Promise<{ data: string[] }> {
+  return delay({ data: [...new Set(store.map((c) => c.summary.brand))].sort() });
+}
+
+export function listBrandConfigs(): Promise<{ data: BrandConfig[] }> {
+  return delay({ data: [...brandConfigs.values()] });
+}
+
+export function saveBrandConfig(brand: string, settings: BrandSettings): Promise<BrandConfig> {
+  const saved = { brand, ...settings };
+  brandConfigs.set(brand, saved);
+  return delay(saved);
 }
 
 export function getMetrics(): Promise<Metrics> {

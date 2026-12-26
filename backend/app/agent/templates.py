@@ -46,6 +46,21 @@ _YES_NO_TA = 'சரி என்றால் "ஆம்" என்று அன
 
 TEMPLATES = {
     # ------------------------------------------------------------------
+    # The invite: carries the chat link to the customer. The desk sends it
+    # from the console on WhatsApp or SMS. No customer name in it, because it
+    # travels outside our own chat.
+    # ------------------------------------------------------------------
+    "chat_invite": {
+        "en": "Hello, this is Dellivery. We could not deliver your {brand} order. "
+        "Please open this link to tell us what to do next: {link}",
+        "hinglish": "Namaste, Dellivery se message hai. Aapka {brand} order deliver nahi ho paya. "
+        "Aage kya karna hai, ye batane ke liye is link ko kholiye: {link}",
+        "hi": "नमस्ते, यह Dellivery की ओर से संदेश है। आपका {brand} ऑर्डर डिलीवर नहीं हो पाया। "
+        "आगे क्या करना है, यह बताने के लिए कृपया यह लिंक खोलें: {link}",
+        "ta": "வணக்கம், Dellivery-யிலிருந்து தொடர்பு கொள்கிறோம். உங்கள் {brand} ஆர்டரை டெலிவரி செய்ய முடியவில்லை. "
+        "அடுத்து என்ன செய்யலாம் என்று சொல்ல இந்த இணைப்பைத் திறங்கள்: {link}",
+    },
+    # ------------------------------------------------------------------
     # Opening messages, one per NDR reason code
     # ------------------------------------------------------------------
     "opening_CUSTOMER_NOT_REACHABLE": {

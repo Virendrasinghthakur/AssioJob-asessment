@@ -12,6 +12,7 @@ import {
   type TmsWrite,
 } from "../api";
 import { dateTime, humanise, languageLabel, rupees } from "../format";
+import { InviteCustomer } from "./InviteCustomer";
 import { MessageBubble } from "./MessageBubble";
 import { PanelStatus } from "./PanelStatus";
 import { PlainBadge, StateBadge, TakeoverBadge } from "./StateBadge";
@@ -247,6 +248,8 @@ export function ConversationDetail({ conversationId }: { conversationId: string 
   return (
     <section className={frame} aria-label="Selected conversation">
       <Header detail={detail} />
+      {/* The key resets the panel, so one customer's invite never shows under another. */}
+      <InviteCustomer key={detail.conversation.id} conversation={detail.conversation} />
       {/* Chat on the left, facts on the right; stacked on narrower screens. */}
       <div className="grid min-h-0 flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_24rem]">
         <Thread detail={detail} />

@@ -148,6 +148,34 @@ export interface Metrics {
   cost_per_rescued_inr: number | null;
 }
 
+export interface Invite {
+  text: string; // ready to send, in the customer's language, link included
+  link: string;
+}
+
+export type Tone = "friendly" | "formal";
+export type BrandAction = "reattempt" | "address_update" | "prepaid" | "rto";
+
+export const TONES: Tone[] = ["friendly", "formal"];
+export const BRAND_ACTIONS: BrandAction[] = ["reattempt", "address_update", "prepaid", "rto"];
+
+export interface BrandSettings {
+  tone: Tone;
+  allowed_actions: BrandAction[];
+  languages: Language[];
+}
+
+export interface BrandConfig extends BrandSettings {
+  brand: string;
+}
+
+/** What the backend uses for a brand that has no saved settings. */
+export const DEFAULT_BRAND_SETTINGS: BrandSettings = {
+  tone: "friendly",
+  allowed_actions: BRAND_ACTIONS,
+  languages: LANGUAGES,
+};
+
 export interface ListFilters {
   state?: string;
   reason_code?: string;
@@ -178,7 +206,7 @@ export function isServerAsleep(error: unknown): boolean {
   return error instanceof ApiError && [0, 502, 503, 504].includes(error.status);
 }
 
-async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+async function request<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
     response = await fetch(API_BASE + path, {
@@ -257,6 +285,12 @@ export function sendOpsMessage(id: string, text: string): Promise<Message> {
   return request("POST", `/api/ops/conversations/${id}/messages`, { text });
 }
 
+/** Prepares the message that carries the chat link. A person on the desk sends it. */
+export function prepareInvite(id: string): Promise<Invite> {
+  if (IS_MOCK) return mock.prepareInvite(id);
+  return request("POST", `/api/ops/conversations/${id}/invite`);
+}
+
 export function getMetrics(): Promise<Metrics> {
   if (IS_MOCK) return mock.getMetrics();
   return request("GET", "/api/ops/metrics");
@@ -265,4 +299,21 @@ export function getMetrics(): Promise<Metrics> {
 export function simulateNdr(reason_code: ReasonCode, language: Language): Promise<{ conversation_id: string; awb: string }> {
   if (IS_MOCK) return mock.simulateNdr(reason_code, language);
   return request("POST", "/api/ops/simulate-ndr", { reason_code, language });
+}
+
+// ---------- Brand settings ----------
+
+export function listBrands(): Promise<{ data: string[] }> {
+  if (IS_MOCK) return mock.listBrands();
+  return request("GET", "/api/ops/brands");
+}
+
+export function listBrandConfigs(): Promise<{ data: BrandConfig[] }> {
+  if (IS_MOCK) return mock.listBrandConfigs();
+  return request("GET", "/api/ops/brand-config");
+}
+
+export function saveBrandConfig(brand: string, settings: BrandSettings): Promise<BrandConfig> {
+  if (IS_MOCK) return mock.saveBrandConfig(brand, settings);
+  return request("PUT", `/api/ops/brand-config/${encodeURIComponent(brand)}`, settings);
 }

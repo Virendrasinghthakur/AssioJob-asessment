@@ -36,6 +36,9 @@ HANDOFF_AFTER_MINUTES = int(os.getenv("HANDOFF_AFTER_MINUTES", "60"))
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 OPS_CONTACT = os.getenv("OPS_CONTACT", "") or "the Dellivery support desk"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "")
+# Where the customer's chat page lives; used to build the link in an invite.
+# The fallback is the address of `npm run dev`.
+CHAT_BASE_URL = (FRONTEND_ORIGIN or "http://localhost:5173").rstrip("/")
 
 # Cost model for "cost per rescued shipment" (G1). Web chat has no per-message fee;
 # on WhatsApp this would be the conversation fee.

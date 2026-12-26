@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { isServerAsleep } from "./api";
 import CustomerChat from "./pages/CustomerChat";
 import OpsConsole from "./pages/OpsConsole";
+import BrandSettings from "./pages/BrandSettings";
 import "./index.css";
 
 const queryClient = new QueryClient({
@@ -28,6 +29,7 @@ createRoot(document.getElementById("root")!).render(
         <Routes>
           <Route path="/" element={<OpsConsole />} />
           <Route path="/ops" element={<OpsConsole />} />
+          <Route path="/brands" element={<BrandSettings />} />
           <Route path="/chat/:conversationId" element={<CustomerChat />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

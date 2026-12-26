@@ -19,7 +19,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Full test suite: 1,608 passed (Sat 26 Dec, against a local Postgres, about one minute).
+Full test suite: 1,629 passed (Sat 26 Dec). About one minute on a local Postgres; run it in parts on Neon.
 
 ## Done on 25 and 26 Dec
 
@@ -34,6 +34,9 @@ Full test suite: 1,608 passed (Sat 26 Dec, against a local Postgres, about one m
 - Duplicate conversations: starting again for an AWB under the same TMS key closes the open
   conversation with the outcome `superseded` and returns a fresh one.
 - All 2,000 seeded NDRs are ingested into the Neon database (2,023 conversations with the simulated ones).
+
+- 26 Dec: "Invite customer" on the console (prepares the chat link message; a person sends it) and a
+  brand settings page at `/brands`. The new invite template also needs a native read-through.
 
 ## Next steps, in order
 
@@ -99,6 +102,7 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 
 ## Known gaps to state in the README
 
+- The chat link is not sent automatically: that needs an SMS or WhatsApp business account.
 - Console has no login (decision 6).
 - Webhook has no authentication; it takes only the AWB from the request and reads the event from the TMS.
 - One conversation per AWB is guaranteed only within one process (no unique index). Fine on one Render instance.
@@ -122,7 +126,7 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 - `backend/app/api/`: `eval.py` (grader hooks, fixed contract), `chat.py`, `ops.py`, `webhook.py`.
 - `backend/app/jobs.py` (poller, reminder, hand-over, scheduler), `events.py` (pub/sub for SSE),
   `models.py`, `db.py`, `config.py`, `main.py`.
-- `frontend/src/`: `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx`, `api.ts`, `mock.ts` (mock mode).
+- `frontend/src/`: `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx`, `pages/BrandSettings.tsx`, `api.ts`, `mock.ts` (mock mode).
 - `eval/run_samples.py`: the 300-sample harness.
 
 ## Working rules agreed with the owner

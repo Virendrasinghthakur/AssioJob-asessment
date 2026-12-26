@@ -323,3 +323,28 @@ async def test_brand_config_create_update_list_and_validation(session_factory):
         for change in ({"tone": "rude"}, {"allowed_actions": ["refund"]}, {"languages": []}, {"languages": ["fr"]}):
             rejected = await http.put("/api/ops/brand-config/Wakefit", json={**good, **change})
             assert rejected.status_code == 422 and isinstance(rejected.json()["detail"], str)
+
+
+async def test_invite_has_the_link_and_is_refused_after_the_end(session_factory, monkeypatch):
+    monkeypatch.setattr(config, "CHAT_BASE_URL", "https://chat.example")
+    await seed(session_factory)
+    async with api_client(make_app(session_factory, ops.router)) as http:
+        # c4 went silent and was handed to the desk: exactly who needs an invite.
+        invite = await http.post("/api/ops/conversations/c4/invite")
+        assert invite.status_code == 200
+        body = invite.json()
+        assert body["link"] == "https://chat.example/chat/c4"
+        assert body["link"] in body["text"] and "Wakefit" in body["text"]
+        assert body["text"].startswith("Namaste")               # c4 is a Hinglish conversation
+        assert "Sunita" not in body["text"] and PHONE not in body["text"]
+
+        assert (await http.post("/api/ops/conversations/c5/invite")).status_code == 409     # opted out
+        assert (await http.post("/api/ops/conversations/c1/invite")).status_code == 409     # closed
+        assert (await http.post("/api/ops/conversations/nope/invite")).status_code == 404
+
+        # The brand list for the settings page: each name once, any case order.
+        assert (await http.get("/api/ops/brands")).json() == {"data": ["boAt", "Mamaearth", "Wakefit", "Wakefit Sleep"]}
+
+    async with session_factory() as session:
+        prepared = await session.scalars(select(TimelineEvent.awb).where(TimelineEvent.type == "chat_invite_prepared"))
+        assert list(prepared) == ["DLVB0004"]                   # the refused ones left no trace

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { IS_MOCK, eventsUrl, listConversations, type ListFilters } from "../api";
 import { useEventSource } from "../useEventSource";
@@ -81,6 +81,9 @@ export default function OpsConsole() {
             <span className={`h-2 w-2 rounded-full ${live ? "bg-emerald-500" : "bg-slate-400"}`} />
             {IS_MOCK ? "Sample data (mock mode)" : live ? "Live" : "Reconnecting…"}
           </span>
+          <Link to="/brands" className="text-sm font-medium text-teal-800 underline underline-offset-2">
+            Brand settings
+          </Link>
         </div>
         <SimulateNdr onCreated={onSimulated} />
       </header>
