@@ -6,10 +6,13 @@ Two rules run through this file:
 - The database is remote, so every screen is built from a few SQL statements,
   never from one query per row.
 """
+from datetime import datetime
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import config, events
@@ -24,6 +27,7 @@ router = APIRouter(prefix="/api/ops")
 
 RESCUED_OUTCOMES = ("reattempt", "address_update", "prepaid")     # the parcel still gets delivered
 RESOLVED_OUTCOMES = RESCUED_OUTCOMES + ("rto",)                   # the customer gave a clear answer
+IN_PROGRESS_STATES = ("opened", "collecting", "awaiting_confirmation", "writing")
 REASON_CODES = ("CUSTOMER_NOT_REACHABLE", "ADDRESS_ISSUE", "FUTURE_DELIVERY_REQUESTED",
                 "CUSTOMER_REFUSED", "COD_NOT_READY")
 SIMULATE_LANGUAGES = ("en", "hi", "ta")                           # what the TMS accepts as preferred_language
@@ -113,9 +117,30 @@ async def _load_summary(session: AsyncSession, conversation_id: str) -> tuple[di
 # List and detail
 # ---------------------------------------------------------------------------
 
-def _list_conditions(state, reason_code, language, brand, q) -> list:
+def _needs_person():
+    """The agent gave up, or somebody on the desk has the chat. Never after an opt-out."""
+    return and_(
+        or_(Conversation.state == "handed_to_ops", Conversation.human_takeover.is_(True)),
+        Conversation.opted_out.is_(False),
+    )
+
+
+def _view_condition(view: str):
+    """The WHERE condition behind each tab above the list."""
+    return {
+        "needs_person": _needs_person(),
+        "in_progress": and_(Conversation.state.in_(IN_PROGRESS_STATES), Conversation.human_takeover.is_(False)),
+        "rescued": Conversation.outcome.in_(RESCUED_OUTCOMES),
+    }[view]
+
+
+def _list_conditions(state, reason_code, language, brand, q, view=None, outcome=None) -> list:
     """The WHERE conditions for the filters that were actually given."""
     conditions = []
+    if view:
+        conditions.append(_view_condition(view))
+    if outcome:
+        conditions.append(Conversation.outcome == outcome)
     if state:
         conditions.append(Conversation.state == state)
     if reason_code:
@@ -142,12 +167,14 @@ async def list_conversations(
     language: str | None = None,
     brand: str | None = None,
     q: str | None = None,
+    view: Literal["needs_person", "in_progress", "rescued"] | None = None,
+    outcome: str | None = None,
     page: int = Query(1, ge=1),
     per_page: int = Query(25, ge=1, le=MAX_PER_PAGE),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """The live list: newest activity first, conversations without messages last."""
-    conditions = _list_conditions(state, reason_code, language, brand, q)
+    conditions = _list_conditions(state, reason_code, language, brand, q, view, outcome)
 
     count_query = (
         select(func.count())
@@ -224,12 +251,19 @@ async def get_conversation(conversation_id: str, session: AsyncSession = Depends
     timeline = await session.scalars(
         select(TimelineEvent).where(TimelineEvent.awb == shipment.awb).order_by(TimelineEvent.id)
     )
-    writes = await session.scalars(
+    writes = list(await session.scalars(
         select(TmsWrite).where(TmsWrite.awb == shipment.awb).order_by(TmsWrite.id)
-    )
+    ))
+    shipment_view = _shipment_dict(shipment)
+    # The shipment row keeps the payment mode of the NDR event. Once a switch to
+    # prepaid is written, show the status the TMS itself uses for it. Only writes made since
+    # this conversation started count: the same AWB may have had an earlier one.
+    started = datetime.fromisoformat(summary["created_at"])
+    if any(write.action == "payment-mode" and write.status == "done" and write.updated_at >= started for write in writes):
+        shipment_view["payment_mode"] = "PREPAID_PENDING"
     return {
         "conversation": summary,
-        "shipment": _shipment_dict(shipment),
+        "shipment": shipment_view,
         "messages": await load_messages(session, conversation_id),
         "timeline": [_timeline_dict(event) for event in timeline],
         "tms_writes": [_tms_write_dict(write) for write in writes],
@@ -330,11 +364,10 @@ def _totals_query():
         .where(Conversation.outcome.in_(RESOLVED_OUTCOMES), Conversation.resolved_at.is_not(None))
         .scalar_subquery()
     )
-    needs_a_person = or_(Conversation.state == "handed_to_ops", Conversation.human_takeover.is_(True))
     return select(
         _count_conversations().label("total"),
         contacted.label("contacted"),
-        _count_conversations(needs_a_person).label("handed_to_ops"),
+        _count_conversations(_needs_person()).label("handed_to_ops"),
         _count_conversations(Conversation.opted_out.is_(True)).label("opted_out"),
         llm_calls.label("llm_calls"),
         median_seconds.label("median_seconds"),

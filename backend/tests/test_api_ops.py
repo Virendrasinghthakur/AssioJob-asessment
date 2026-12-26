@@ -105,6 +105,13 @@ async def test_list_sort_filters_and_pagination(session_factory):
         assert await ids(http, "?q=%25") == []                            # a typed % is not a wildcard
         assert await ids(http, "?state=closed&brand=wakefit") == ["c1"]
 
+        # The tabs, and the outcome filter behind the donut chart.
+        assert await ids(http, "?view=needs_person") == ["c4", "c6"]      # handed over, or taken over
+        assert await ids(http, "?view=in_progress") == []                 # c6 is open, but a person has it
+        assert await ids(http, "?view=rescued") == ["c2", "c1"]
+        assert await ids(http, "?outcome=rto") == ["c3"]
+        assert (await http.get("/api/ops/conversations?view=nope")).status_code == 422
+
         # Pagination: total counts every match, not only this page.
         second = (await http.get("/api/ops/conversations?per_page=2&page=2")).json()
         assert [row["id"] for row in second["data"]] == ["c2", "c1"]
@@ -177,6 +184,13 @@ async def test_detail_shows_timeline_and_writes_but_no_phone_or_tms_response(ses
 
         assert PHONE not in response.text
         assert "RAW-TMS-RESPONSE" not in response.text
+
+        # After a switch to prepaid the card must not say COD any more.
+        async with session_factory() as session:
+            session.add(TmsWrite(awb="DLVS0002", action="payment-mode", idempotency_key="key-3", status="done", payload={}))
+            await session.commit()
+        after = (await http.get(f"/api/ops/conversations/{conversation.id}")).json()
+        assert after["shipment"]["payment_mode"] == "PREPAID_PENDING"
         assert (await http.get("/api/ops/conversations/nope")).status_code == 404
 
 
@@ -204,7 +218,7 @@ async def test_takeover_ops_message_silent_agent_then_release(session_factory, m
 
             # During takeover the customer's message is stored but the agent stays silent.
             quiet = await http.post(f"/api/chat/{cid}/messages", json={"text": "tomorrow morning"})
-            assert quiet.json() == {"messages": [], "state": "opened"}
+            assert quiet.json() == {"messages": [], "state": "opened", "quick_replies": []}
 
             released = await http.post(f"{base}/release")
             assert released.json()["human_takeover"] is False

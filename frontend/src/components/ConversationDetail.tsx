@@ -12,6 +12,10 @@ import {
   type TmsWrite,
 } from "../api";
 import { dateTime, humanise, languageLabel, rupees } from "../format";
+import { mergeMessages, newPending, withPending, type PendingMessage } from "../messageOrder";
+import { timelineText } from "../timelineText";
+import { useStoredFlag } from "../useStoredFlag";
+import { CollapseButton } from "./CollapseButton";
 import { InviteCustomer } from "./InviteCustomer";
 import { MessageBubble } from "./MessageBubble";
 import { PanelStatus } from "./PanelStatus";
@@ -21,12 +25,18 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
   return <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">{children}</h3>;
 }
 
+/** "COD · ₹399", or that the customer has switched to paying online. */
+function paymentText(shipment: Shipment): string {
+  const mode = shipment.payment_mode === "PREPAID_PENDING" ? "Online, waiting for payment" : shipment.payment_mode;
+  return shipment.cod_amount === null ? mode : `${mode} · ${rupees(shipment.cod_amount)}`;
+}
+
 function ShipmentCard({ shipment }: { shipment: Shipment }) {
   const rows: [string, string][] = [
     ["AWB", shipment.awb],
     ["Brand", shipment.brand],
     ["NDR reason", humanise(shipment.reason_code)],
-    ["Payment", shipment.cod_amount === null ? shipment.payment_mode : `${shipment.payment_mode} · ${rupees(shipment.cod_amount)}`],
+    ["Payment", paymentText(shipment)],
     ["Customer", `${shipment.customer_name} · ${shipment.customer_phone_masked}`],
     ["Address", [shipment.address_line1, shipment.landmark, shipment.city, shipment.pincode].filter(Boolean).join(", ")],
   ];
@@ -45,29 +55,24 @@ function ShipmentCard({ shipment }: { shipment: Shipment }) {
   );
 }
 
-/** Detail is a small free-form object; show it as "key: value" pairs. */
-function detailText(detail: TimelineEvent["detail"]): string {
-  if (!detail) return "";
-  return Object.entries(detail)
-    .map(([key, value]) => `${humanise(key)}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`)
-    .join(" · ");
-}
-
 function Timeline({ events }: { events: TimelineEvent[] }) {
   return (
     <div>
       <SectionTitle>Timeline</SectionTitle>
       {events.length === 0 && <p className="text-sm text-slate-500">No events yet.</p>}
       <ol className="space-y-2 border-l-2 border-slate-200 pl-3">
-        {events.map((event) => (
-          <li key={event.id} className="text-sm">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className={`font-medium ${event.type.includes("failed") ? "text-rose-700" : "text-slate-900"}`}>{humanise(event.type)}</span>
-              <span className="shrink-0 text-xs text-slate-500">{dateTime(event.created_at)}</span>
-            </div>
-            {event.detail && <div className="break-words text-xs text-slate-600">{detailText(event.detail)}</div>}
-          </li>
-        ))}
+        {events.map((event) => {
+          const { title, note, failed } = timelineText(event);
+          return (
+            <li key={event.id} className="text-sm">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className={`font-medium ${failed ? "text-rose-700" : "text-slate-900"}`}>{title}</span>
+                <span className="shrink-0 text-xs text-slate-500">{dateTime(event.created_at)}</span>
+              </div>
+              {note && <div className="break-words text-xs text-slate-600">{note}</div>}
+            </li>
+          );
+        })}
       </ol>
     </div>
   );
@@ -114,18 +119,28 @@ function Thread({ detail }: { detail: Detail }) {
   const { conversation, messages } = detail;
   const queryClient = useQueryClient();
   const [text, setText] = useState("");
+  // Shown at once, in the right place, until the server's copy is loaded (see messageOrder.ts).
+  const [pending, setPending] = useState<PendingMessage[]>([]);
   const scroller = useRef<HTMLDivElement>(null);
 
   // Keep the newest message in view.
   useEffect(() => {
     // Scroll the message area itself; scrollIntoView would also move the whole page.
     if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-  }, [conversation.id, messages.length]);
+  }, [conversation.id, messages.length, pending.length]);
 
   const send = useMutation({
-    mutationFn: (body: string) => sendOpsMessage(conversation.id, body),
-    onSuccess: () => {
-      setText("");
+    mutationFn: (message: PendingMessage) => sendOpsMessage(conversation.id, message.text),
+    onError: (_error, message) => {
+      setPending((list) => list.filter((p) => p.key !== message.key));
+      setText((typed) => [message.text, typed].filter(Boolean).join(" ")); // give the text back
+    },
+    onSuccess: (saved, message) => {
+      // The answer is the saved message, so show it now instead of waiting for the reload.
+      queryClient.setQueryData<Detail>(["conversation", conversation.id], (current) =>
+        current && { ...current, messages: mergeMessages(current.messages, [saved]) },
+      );
+      setPending((list) => list.map((p) => (p.key === message.key ? { ...p, sent: true } : p)));
       queryClient.invalidateQueries({ queryKey: ["conversation", conversation.id] });
       queryClient.invalidateQueries({ queryKey: ["conversations"] });
     },
@@ -139,15 +154,19 @@ function Thread({ detail }: { detail: Detail }) {
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
     const body = text.trim();
-    if (body && canReply && !send.isPending) send.mutate(body);
+    if (!body || !canReply || send.isPending) return;
+    const message = newPending(body, "ops", messages);
+    setPending((list) => [...list, message]);
+    setText("");
+    send.mutate(message);
   };
 
   return (
     <div className="flex min-h-80 flex-col xl:min-h-0">
-      <div ref={scroller} className="max-h-[32rem] flex-1 space-y-2 overflow-y-auto bg-slate-50 p-3 xl:max-h-none">
+      <div ref={scroller} tabIndex={0} aria-label="Messages" className="no-scrollbar max-h-[32rem] flex-1 space-y-2 overflow-y-auto bg-slate-50 p-3 xl:max-h-none">
         {messages.length === 0 && <p className="p-4 text-center text-sm text-slate-500">No messages yet.</p>}
-        {messages.map((message) => (
-          <MessageBubble key={message.id} message={message} rightSide="desk" />
+        {withPending(messages, pending).map(({ key, message, sending }) => (
+          <MessageBubble key={key} message={message} pending={sending} rightSide="desk" />
         ))}
       </div>
       <form onSubmit={submit} className="border-t border-slate-200 p-2">
@@ -227,7 +246,9 @@ export function ConversationDetail({ conversationId }: { conversationId: string 
     enabled: conversationId !== null,
   });
 
-  const frame = "flex min-h-0 flex-col rounded-lg border border-slate-200 bg-white";
+  const [infoCollapsed, toggleInfo] = useStoredFlag("info-collapsed", false);
+
+  const frame = "flex min-h-0 flex-1 flex-col rounded-lg border border-slate-200 bg-white";
 
   if (conversationId === null) {
     return (
@@ -251,13 +272,24 @@ export function ConversationDetail({ conversationId }: { conversationId: string 
       {/* The key resets the panel, so one customer's invite never shows under another. */}
       <InviteCustomer key={detail.conversation.id} conversation={detail.conversation} />
       {/* Chat on the left, facts on the right; stacked on narrower screens. */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_24rem]">
-        <Thread detail={detail} />
-        <div className="space-y-5 overflow-y-auto border-t border-slate-200 p-4 xl:border-l xl:border-t-0">
-          <ShipmentCard shipment={detail.shipment} />
-          <TmsWrites writes={detail.tms_writes} />
-          <Timeline events={detail.timeline} />
-        </div>
+      <div className={`grid min-h-0 flex-1 grid-cols-1 ${infoCollapsed ? "xl:grid-cols-[minmax(0,1fr)_3rem]" : "xl:grid-cols-[minmax(0,1fr)_24rem]"}`}>
+        {/* The key resets the reply box, so a draft never lands in another customer's chat. */}
+        <Thread key={detail.conversation.id} detail={detail} />
+        {infoCollapsed ? (
+          <aside className="flex items-center gap-3 border-t border-slate-200 p-2 xl:flex-col xl:border-l xl:border-t-0">
+            <CollapseButton collapsed onToggle={toggleInfo} what="shipment details" points="right" />
+            <h3 className="text-sm font-semibold text-slate-700 xl:[writing-mode:vertical-rl]">Shipment details</h3>
+          </aside>
+        ) : (
+          <aside tabIndex={0} aria-label="Shipment details" className="no-scrollbar relative space-y-5 overflow-y-auto border-t border-slate-200 p-4 xl:border-l xl:border-t-0">
+            <div className="absolute right-2 top-2">
+              <CollapseButton collapsed={false} onToggle={toggleInfo} what="shipment details" points="right" />
+            </div>
+            <ShipmentCard shipment={detail.shipment} />
+            <TmsWrites writes={detail.tms_writes} />
+            <Timeline events={detail.timeline} />
+          </aside>
+        )}
       </div>
     </section>
   );

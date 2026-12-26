@@ -552,6 +552,11 @@ def day_label(day: date, today: date, language: str) -> str:
     return exact
 
 
+def relative_day(offset: int, language: str) -> str:
+    """ "today" / "tomorrow" / "day after tomorrow" for offset 0, 1, 2, without the date."""
+    return _RELATIVE_DAY[language][offset]
+
+
 def slot_label(slot: str, language: str) -> str:
     """Return "morning" / "afternoon" / "evening" in the customer's language."""
     return _SLOTS[language][slot]

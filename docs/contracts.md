@@ -143,15 +143,15 @@ customer_name, customer_phone_masked, city, last_message, last_message_at, creat
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/chat/{conversation_id}` | | `{conversation_id, state, language, brand, messages: Message[]}` |
-| POST | `/api/chat/{conversation_id}/messages` | `{text}` | `{messages: Message[]}` (the new agent replies) |
+| GET | `/api/chat/{conversation_id}` | | `{conversation_id, state, language, brand, messages: Message[], quick_replies: string[]}` |
+| POST | `/api/chat/{conversation_id}/messages` | `{text}` | `{messages: Message[], state, quick_replies: string[]}` (the new agent replies; the buttons that fit the last question) |
 | GET | `/api/chat/{conversation_id}/events` | | SSE; event `message`, data = one `Message` |
 
 ### Ops console
 
 | Method | Path | Body / query | Response |
 |---|---|---|---|
-| GET | `/api/ops/conversations` | `state, reason_code, language, brand, q, page, per_page` | `{data: ConversationSummary[], total, page, per_page}` |
+| GET | `/api/ops/conversations` | `state, reason_code, language, brand, q, view (needs_person, in_progress, rescued), outcome, page, per_page` | `{data: ConversationSummary[], total, page, per_page}` |
 | GET | `/api/ops/conversations/{id}` | | `{conversation: ConversationSummary, shipment, messages: Message[], timeline, tms_writes}` |
 | POST | `/api/ops/conversations/{id}/takeover` | | `ConversationSummary` (human_takeover true; the agent stops replying) |
 | POST | `/api/ops/conversations/{id}/release` | | `ConversationSummary` |

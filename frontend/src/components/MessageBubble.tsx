@@ -24,7 +24,7 @@ export function MessageBubble({ message, rightSide, pending = false }: Props) {
 
   return (
     <div className={`flex ${onRight ? "justify-end" : "justify-start"}`}>
-      <div className={`max-w-[82%] rounded-2xl px-3 py-2 shadow-sm ${colours} ${onRight ? "rounded-br-sm" : "rounded-bl-sm"} ${pending ? "opacity-60" : ""}`}>
+      <div className={`max-w-[min(82%,40rem)] rounded-2xl px-3 py-2 shadow-sm ${colours} ${onRight ? "rounded-br-sm" : "rounded-bl-sm"} ${pending ? "opacity-60" : ""}`}>
         {showLabel && (
           <div className={`mb-0.5 text-[11px] font-semibold ${message.sender === "ops" ? "text-orange-800" : onRight ? "text-teal-100" : "text-slate-500"}`}>
             {SENDER_LABELS[message.sender]}

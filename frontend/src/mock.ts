@@ -3,6 +3,7 @@
 // `IS_MOCK` branches in api.ts.
 
 import type {
+  ChatReply,
   BrandConfig,
   BrandSettings,
   ChatView,
@@ -269,23 +270,25 @@ export function getChat(id: string): Promise<ChatView> {
   const c = find(id);
   return delay({
     conversation_id: id, state: c.summary.state, language: c.summary.language, brand: c.summary.brand,
-    messages: [...c.messages],
+    messages: [...c.messages], quick_replies: [],
   });
 }
 
-export function sendChatMessage(id: string, text: string): Promise<{ messages: Message[] }> {
+export function sendChatMessage(id: string, text: string): Promise<ChatReply> {
   const c = find(id);
   addMessage(c, "customer", text);
   // A canned reply is enough to exercise the UI; the real agent lives in the backend.
-  if (c.summary.human_takeover || c.summary.state === "opted_out") return delay({ messages: [] });
+  if (c.summary.human_takeover || c.summary.state === "opted_out") {
+    return delay({ messages: [], state: c.summary.state, quick_replies: [] });
+  }
   if (text.trim().toUpperCase() === "STOP") {
     c.summary.state = "opted_out";
     c.summary.opted_out = true;
     c.summary.outcome = "opt_out";
-    return delay({ messages: [addMessage(c, "agent", "Understood. You will not receive any more messages from us.")] });
+    return delay({ messages: [addMessage(c, "agent", "Understood. You will not receive any more messages from us.")], state: c.summary.state, quick_replies: [] });
   }
   if (c.summary.state === "opened") c.summary.state = "collecting";
-  return delay({ messages: [addMessage(c, "agent", "(Mock agent) Thanks, noted. This is sample data, so nothing was written to the TMS.")] });
+  return delay({ messages: [addMessage(c, "agent", "(Mock agent) Thanks, noted. This is sample data, so nothing was written to the TMS.")], state: c.summary.state, quick_replies: ["Yes", "No"] });
 }
 
 export function listConversations(filters: ListFilters): Promise<ConversationList> {
@@ -293,6 +296,14 @@ export function listConversations(filters: ListFilters): Promise<ConversationLis
   const brand = (filters.brand ?? "").toLowerCase();
   const matches = store
     .map((c) => c.summary)
+    .filter((s) => !filters.outcome || s.outcome === filters.outcome)
+    .filter((s) => {
+      const needsPerson = s.state === "handed_to_ops" || s.human_takeover;
+      if (filters.view === "needs_person") return needsPerson;
+      if (filters.view === "in_progress") return !needsPerson && s.state !== "closed" && s.state !== "opted_out";
+      if (filters.view === "rescued") return ["reattempt", "address_update", "prepaid"].includes(s.outcome ?? "");
+      return true;
+    })
     .filter((s) => !filters.state || s.state === filters.state)
     .filter((s) => !filters.reason_code || s.reason_code === filters.reason_code)
     .filter((s) => !filters.language || s.language === filters.language)

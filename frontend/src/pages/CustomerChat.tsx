@@ -4,21 +4,22 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { eventsUrl, getChat, sendChatMessage, type ChatView, type Message } from "../api";
 import { useEventSource } from "../useEventSource";
 import { MessageBubble } from "../components/MessageBubble";
+import { mergeMessages, newPending, withPending, type PendingMessage } from "../messageOrder";
 import { PanelStatus } from "../components/PanelStatus";
-
-/** Adds messages to a list, skipping any id already present (POST replies and the event stream can overlap). */
-function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
-  const seen = new Set(existing.map((m) => m.id));
-  const fresh = incoming.filter((m) => !seen.has(m.id));
-  return fresh.length === 0 ? existing : [...existing, ...fresh];
-}
 
 export default function CustomerChat() {
   const { conversationId = "" } = useParams();
   const queryClient = useQueryClient();
   const chatKey = ["chat", conversationId];
 
-  const chat = useQuery({ queryKey: chatKey, queryFn: () => getChat(conversationId) });
+  // A reload may have started before the newest reply was saved. Merging keeps that reply on
+  // screen, where replacing the list would make it vanish until the next reload.
+  const loadChat = async () => {
+    const fresh = await getChat(conversationId);
+    const shown = queryClient.getQueryData<ChatView>(chatKey)?.messages ?? [];
+    return { ...fresh, messages: mergeMessages(shown, fresh.messages) };
+  };
+  const chat = useQuery({ queryKey: chatKey, queryFn: loadChat });
 
   // The query cache is the single list of messages; replies and live events are merged into it.
   const addMessages = (incoming: Message[]) => {
@@ -34,51 +35,60 @@ export default function CustomerChat() {
     queryClient.invalidateQueries({ queryKey: chatKey });
   });
 
-  // The customer's own message is shown at once, greyed, until the server answers.
+  // The customer's own messages are shown at once, in their final place, until the server's
+  // copy arrives (see messageOrder.ts). A list, because a quick second message can be sent
+  // before the copy of the first one has come back.
   const [text, setText] = useState("");
-  // `knownCount` is how many messages were on screen when it was sent (see `showPending` below).
-  const [pending, setPending] = useState<{ text: string; knownCount: number } | null>(null);
+  const [pending, setPending] = useState<PendingMessage[]>([]);
+  const messages = chat.data?.messages ?? [];
 
   const send = useMutation({
-    mutationFn: (body: string) => sendChatMessage(conversationId, body),
-    onSuccess: (result) => {
-      addMessages(result.messages);
-      // The reply does not include the customer's saved message or the new state, so reload both.
-      // Not awaited: the reload takes a few seconds on a slow connection, and until it ended the
-      // send button stayed locked, so a quick "yes" typed after the agent's question was ignored.
-      // The greyed copy stays on screen until the reload brings the saved one (see `showPending`).
+    mutationFn: (message: PendingMessage) => sendChatMessage(conversationId, message.text),
+    onSuccess: (result, message) => {
+      setPending((list) => list.map((p) => (p.key === message.key ? { ...p, sent: true } : p)));
+      queryClient.setQueryData<ChatView>(chatKey, (current) =>
+        current && {
+          ...current,
+          state: result.state,
+          quick_replies: result.quick_replies,
+          messages: mergeMessages(current.messages, result.messages),
+        },
+      );
+      // Fetches the server's copy of the customer's message. Not awaited: it takes a few
+      // seconds on a slow connection and must not lock the send button.
       queryClient.invalidateQueries({ queryKey: chatKey });
     },
-    // Not sent: remove the greyed copy (the text goes back into the box, see `submit`).
-    onError: () => setPending(null),
+    // Not sent: take the message out of the chat and give the text back.
+    onError: (_error, message) => {
+      setPending((list) => list.filter((p) => p.key !== message.key));
+      setText((typed) => [message.text, typed].filter(Boolean).join(" "));
+    },
   });
 
+  const sendText = (body: string) => {
+    if (!body || send.isPending) return;
+    const message = newPending(body, "customer", messages);
+    setPending((list) => [...list, message]);
+    send.mutate(message);
+  };
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
-    const body = text.trim();
-    if (!body || send.isPending) return;
-    setPending({ text: body, knownCount: chat.data?.messages.length ?? 0 });
+    if (!text.trim() || send.isPending) return;
+    sendText(text.trim());
     setText("");
-    send.mutate(body, { onError: () => setText(body) }); // give the text back if sending failed
   };
 
   // Keep the newest message in view.
   const scroller = useRef<HTMLElement>(null);
-  const messageCount = chat.data?.messages.length ?? 0;
   useEffect(() => {
     if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-  }, [messageCount, pending]);
-
-  // If the saved copy of the customer's message has already arrived (through the event stream
-  // or a reload), hide the greyed copy so the message is not shown twice.
-  const alreadySaved =
-    pending !== null &&
-    (chat.data?.messages ?? []).slice(pending.knownCount).some((m) => m.sender === "customer" && m.text === pending.text);
-  const showPending = pending !== null && !alreadySaved;
+  }, [messages.length, pending.length, send.isPending, chat.data?.quick_replies.length]);
 
   const state = chat.data?.state;
   const optedOut = state === "opted_out";
   const ended = state === "closed" || optedOut;
+  const agentAnswers = state === "opened" || state === "collecting" || state === "awaiting_confirmation";
+  const quickReplies = send.isPending ? [] : (chat.data?.quick_replies ?? []);
 
   return (
     // h-dvh follows the visible height on phones, so the input stays above the on-screen keyboard.
@@ -93,21 +103,21 @@ export default function CustomerChat() {
         </div>
       </header>
 
-      <main ref={scroller} className="flex-1 space-y-2 overflow-y-auto px-3 py-3" aria-live="polite">
+      <main ref={scroller} tabIndex={0} className="no-scrollbar flex-1 space-y-2 overflow-y-auto px-3 py-3" aria-live="polite">
         {!chat.data && (
           <div className="rounded-lg bg-white/80">
             <PanelStatus query={chat} what="your conversation" />
           </div>
         )}
-        {chat.data?.messages.map((message) => (
-          <MessageBubble key={message.id} message={message} rightSide="customer" />
+        {withPending(messages, pending).map(({ key, message, sending }) => (
+          <MessageBubble key={key} message={message} pending={sending} rightSide="customer" />
         ))}
-        {showPending && (
-          <MessageBubble
-            pending
-            rightSide="customer"
-            message={{ id: "pending", sender: "customer", text: pending.text, created_at: new Date().toISOString() }}
-          />
+        {send.isPending && agentAnswers && (
+          <div className="flex w-fit gap-1 rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3" role="status" aria-label="Writing a reply">
+            {[0, 150, 300].map((delay) => (
+              <span key={delay} className="h-2 w-2 animate-bounce rounded-full bg-slate-400 motion-reduce:animate-none" style={{ animationDelay: `${delay}ms` }} />
+            ))}
+          </div>
         )}
       </main>
 
@@ -116,6 +126,20 @@ export default function CustomerChat() {
           {optedOut
             ? "This conversation has ended. You will not receive any more messages."
             : "This conversation has ended. Thank you."}
+        </div>
+      )}
+
+      {quickReplies.length > 0 && (
+        <div className="flex flex-wrap justify-end gap-2 px-3 pb-2" aria-label="Quick replies">
+          {quickReplies.map((reply) => (
+            <button
+              key={reply}
+              onClick={() => sendText(reply)}
+              className="min-h-11 rounded-full border border-teal-700 bg-white px-4 text-[15px] font-medium text-teal-800 first-letter:uppercase hover:bg-teal-50"
+            >
+              {reply}
+            </button>
+          ))}
         </div>
       )}
 

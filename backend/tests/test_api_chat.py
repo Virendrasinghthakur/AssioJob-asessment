@@ -112,7 +112,7 @@ async def test_chat_scenario_reschedule_without_leaking_pii(session_factory, mon
         bodies.append(opened.text)
         assert opened.status_code == 200
         view = opened.json()
-        assert set(view) == {"conversation_id", "state", "language", "brand", "messages"}
+        assert set(view) == {"conversation_id", "state", "language", "brand", "messages", "quick_replies"}
         assert (view["conversation_id"], view["state"], view["brand"]) == (conversation.id, "opened", "Wakefit")
         assert [m["sender"] for m in view["messages"]] == ["agent"]
         assert set(view["messages"][0]) == {"id", "sender", "text", "created_at"}
@@ -122,6 +122,7 @@ async def test_chat_scenario_reschedule_without_leaking_pii(session_factory, mon
         bodies.append(asked.text)
         assert asked.status_code == 200
         assert asked.json()["state"] == "awaiting_confirmation"
+        assert asked.json()["quick_replies"] == ["Yes", "No"]
         assert [m["sender"] for m in asked.json()["messages"]] == ["agent"]
         assert tms.writes == []     # nothing is written before the customer confirms
 

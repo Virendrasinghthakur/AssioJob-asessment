@@ -6,6 +6,7 @@ import { useEventSource } from "../useEventSource";
 import { ConversationDetail } from "../components/ConversationDetail";
 import { ConversationList } from "../components/ConversationList";
 import { MetricsPanel } from "../components/MetricsPanel";
+import { useStoredFlag } from "../useStoredFlag";
 import { SimulateNdr } from "../components/SimulateNdr";
 
 /** Shortest time between two reloads of the list and the metrics caused by live events. */
@@ -29,7 +30,20 @@ export default function OpsConsole() {
   // The selected conversation lives in the URL (?c=...) so a link to it can be shared on the desk.
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedId = searchParams.get("c");
-  const select = (id: string) => setSearchParams({ c: id });
+  const detailPanel = useRef<HTMLDivElement>(null);
+  const select = (id: string) => {
+    setSearchParams({ c: id });
+    // On small screens the conversation is below the list, so bring it into view.
+    if (window.matchMedia("(max-width: 1023px)").matches) detailPanel.current?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  const [listCollapsed, toggleList] = useStoredFlag("list-collapsed", false);
+
+  // A donut slice filters the list; clicking the active one again removes the filter.
+  const filterBy = (key: "outcome" | "reason_code", value: string) => {
+    setFilters({ ...filters, view: undefined, [key]: filters[key] === value ? undefined : value, page: 1 });
+    if (listCollapsed) toggleList(); // the result must be visible
+  };
 
   const list = useQuery({
     queryKey: ["conversations", debouncedFilters],
@@ -88,12 +102,21 @@ export default function OpsConsole() {
         <SimulateNdr onCreated={onSimulated} />
       </header>
 
-      <MetricsPanel />
+      <MetricsPanel filters={filters} onFilter={filterBy} />
 
       {/* From lg up the two panels fill the rest of the screen and scroll on their own; below that they stack. */}
-      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[22rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
-        <ConversationList query={list} filters={filters} onFiltersChange={setFilters} selectedId={selectedId} onSelect={select} />
-        <ConversationDetail conversationId={selectedId} />
+      <main
+        className={`grid min-h-0 flex-1 grid-cols-1 gap-3 max-lg:auto-rows-max ${
+          listCollapsed ? "lg:grid-cols-[3rem_minmax(0,1fr)]" : "lg:grid-cols-[22rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]"
+        }`}
+      >
+        <ConversationList
+          query={list} filters={filters} onFiltersChange={setFilters} selectedId={selectedId} onSelect={select}
+          collapsed={listCollapsed} onToggle={toggleList}
+        />
+        <div ref={detailPanel} className="flex min-h-0 min-w-0 flex-col">
+          <ConversationDetail conversationId={selectedId} />
+        </div>
       </main>
     </div>
   );

@@ -117,6 +117,14 @@ export interface ChatView {
   language: Language;
   brand: string;
   messages: Message[];
+  quick_replies: string[]; // tap-to-answer buttons for the last question
+}
+
+/** What comes back after the customer sends a message. */
+export interface ChatReply {
+  messages: Message[];
+  state: ConversationState;
+  quick_replies: string[];
 }
 
 export interface ConversationList {
@@ -176,7 +184,11 @@ export const DEFAULT_BRAND_SETTINGS: BrandSettings = {
   languages: LANGUAGES,
 };
 
+export type ListView = "needs_person" | "in_progress" | "rescued";
+
 export interface ListFilters {
+  view?: ListView;
+  outcome?: string;
   state?: string;
   reason_code?: string;
   language?: string;
@@ -253,7 +265,7 @@ export function getChat(conversationId: string): Promise<ChatView> {
 }
 
 /** Sends one customer message and returns the agent's new replies. */
-export function sendChatMessage(conversationId: string, text: string): Promise<{ messages: Message[]; state?: ConversationState }> {
+export function sendChatMessage(conversationId: string, text: string): Promise<ChatReply> {
   if (IS_MOCK) return mock.sendChatMessage(conversationId, text);
   return request("POST", `/api/chat/${conversationId}/messages`, { text });
 }

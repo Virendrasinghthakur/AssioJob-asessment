@@ -6,6 +6,14 @@
     "Noto Sans Tamil", "Nirmala UI", "Helvetica Neue", Arial, sans-serif;
 }
 
+/* The cards still scroll (wheel, touch, keyboard); only the bar itself is hidden. */
+@utility no-scrollbar {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 html,
 body,
 #root {

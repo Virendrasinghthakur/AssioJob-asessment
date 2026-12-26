@@ -19,7 +19,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Full test suite: 1,630 passed (Sat 26 Dec). About one minute on a local Postgres; run it in parts on Neon.
+Test suite: 1,641 tests. Sun 27 Dec: 1,595 re-run and passed; the 46 for the state machine, write-back, jobs, db and webhook last passed on Sat 26 Dec (that code is unchanged). About one minute on a local Postgres; run it in parts on Neon.
 
 ## Done on 25 and 26 Dec
 
@@ -37,6 +37,12 @@ Full test suite: 1,630 passed (Sat 26 Dec). About one minute on a local Postgres
 
 - 26 Dec: "Invite customer" on the console (prepares the chat link message; a person sends it) and a
   brand settings page at `/brands`. The new invite template also needs a native read-through.
+
+- 27 Dec: console redesign (two rows of metrics, donuts that filter the list, tabs, collapsible panels,
+  plain timeline wording) and quick-reply buttons in the chat (`agent/quick_replies.py`). Sent messages
+  keep their place in the chat (`frontend/src/messageOrder.ts`).
+- Open decision: after a side question at the read-back ("give me a discount"), a typed "yes" still
+  confirms the earlier outcome, although our last question was a different one. The buttons are hidden there.
 
 ## Next steps, in order
 

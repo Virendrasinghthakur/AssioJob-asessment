@@ -1,7 +1,15 @@
-import { LANGUAGES, REASON_CODES, STATES, type ConversationList as ListData, type ConversationSummary, type ListFilters } from "../api";
+import { LANGUAGES, REASON_CODES, STATES, type ConversationList as ListData, type ConversationSummary, type ListFilters, type ListView } from "../api";
 import { humanise, languageLabel, relativeTime } from "../format";
+import { CollapseButton } from "./CollapseButton";
 import { PanelStatus } from "./PanelStatus";
 import { PlainBadge, StateBadge, TakeoverBadge } from "./StateBadge";
+
+const TABS: { view: ListView | undefined; label: string }[] = [
+  { view: undefined, label: "All" },
+  { view: "needs_person", label: "Needs a person" },
+  { view: "in_progress", label: "In progress" },
+  { view: "rescued", label: "Rescued" },
+];
 
 const INPUT = "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-800 placeholder:text-slate-400";
 
@@ -13,10 +21,22 @@ export function needsHuman(c: ConversationSummary): boolean {
 function Filters({ filters, onChange }: { filters: ListFilters; onChange: (next: ListFilters) => void }) {
   // Any filter change goes back to page 1.
   const set = (key: keyof ListFilters, value: string) => onChange({ ...filters, [key]: value, page: 1 });
-  const active = Boolean(filters.state || filters.reason_code || filters.language || filters.brand || filters.q);
+  const active = Boolean(filters.state || filters.reason_code || filters.language || filters.brand || filters.q || filters.outcome);
 
   return (
     <div className="space-y-2 border-b border-slate-200 p-3">
+      <div className="flex gap-1 rounded-md bg-slate-100 p-1" role="group" aria-label="Show">
+        {TABS.map((tab) => (
+          <button
+            key={tab.label}
+            aria-pressed={filters.view === tab.view}
+            onClick={() => onChange({ ...filters, view: tab.view, page: 1 })}
+            className={`flex-auto whitespace-nowrap rounded px-1.5 py-1 text-xs font-medium ${filters.view === tab.view ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"}`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
       <input
         type="search"
         aria-label="Search"
@@ -47,9 +67,16 @@ function Filters({ filters, onChange }: { filters: ListFilters; onChange: (next:
         />
       </div>
       {active && (
-        <button className="text-xs font-medium text-teal-800 underline underline-offset-2" onClick={() => onChange({ page: 1, per_page: filters.per_page })}>
-          Clear filters
-        </button>
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <button
+            className="font-medium text-teal-800 underline underline-offset-2"
+            onClick={() => onChange({ view: filters.view, page: 1, per_page: filters.per_page })}
+          >
+            Clear filters
+          </button>
+          {/* The outcome is chosen on the donut chart, so say here that it is active. */}
+          {filters.outcome && <span className="text-slate-600">Outcome: {humanise(filters.outcome)}</span>}
+        </div>
       )}
     </div>
   );
@@ -99,19 +126,34 @@ interface Props {
   onFiltersChange: (next: ListFilters) => void;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  collapsed: boolean;
+  onToggle: () => void;
 }
 
-export function ConversationList({ query, filters, onFiltersChange, selectedId, onSelect }: Props) {
+export function ConversationList({ query, filters, onFiltersChange, selectedId, onSelect, collapsed, onToggle }: Props) {
   const list = query.data;
   const page = filters.page ?? 1;
   const lastPage = list ? Math.max(1, Math.ceil(list.total / list.per_page)) : 1;
 
+  if (collapsed) {
+    return (
+      <section className="flex items-center gap-3 rounded-lg border border-slate-200 bg-white p-2 lg:flex-col" aria-label="Conversations">
+        <CollapseButton collapsed onToggle={onToggle} what="conversation list" points="left" />
+        <h2 className="text-sm font-semibold text-slate-700 lg:[writing-mode:vertical-rl]">Conversations</h2>
+      </section>
+    );
+  }
+
   return (
     <section className="flex min-h-0 flex-col rounded-lg border border-slate-200 bg-white" aria-label="Conversations">
+      <div className="flex items-center justify-between px-3 pt-2">
+        <h2 className="text-sm font-semibold text-slate-800">Conversations</h2>
+        <CollapseButton collapsed={false} onToggle={onToggle} what="conversation list" points="left" />
+      </div>
       <Filters filters={filters} onChange={onFiltersChange} />
 
       {/* Capped height while the panels are stacked (tablet), so the selected conversation stays within reach. */}
-      <div className="max-h-[26rem] min-h-48 flex-1 overflow-y-auto lg:max-h-none">
+      <div className="no-scrollbar max-h-[26rem] min-h-48 flex-1 overflow-y-auto lg:max-h-none">
         {!list && <PanelStatus query={query} what="conversations" />}
         {list && list.data.length === 0 && (
           <p className="p-6 text-center text-sm text-slate-500">No conversations match these filters.</p>

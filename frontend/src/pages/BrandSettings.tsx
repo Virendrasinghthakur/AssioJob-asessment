@@ -132,7 +132,7 @@ export default function BrandSettings() {
         </div>
       ) : (
         <main className="grid gap-3 md:grid-cols-[16rem_minmax(0,1fr)]">
-          <ul className="max-h-60 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 bg-white md:max-h-[40rem]">
+          <ul className="max-h-60 divide-y divide-slate-100 no-scrollbar overflow-y-auto rounded-lg border border-slate-200 bg-white md:max-h-[40rem]">
             {names.length === 0 && <li className="p-4 text-sm text-slate-500">No brands yet. They appear with the first NDR.</li>}
             {names.map((name) => (
               <li key={name}>
