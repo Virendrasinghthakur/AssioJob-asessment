@@ -181,7 +181,7 @@ Starting the backend starts the poller, which opens a conversation for every ope
 
 ```bash
 cd backend
-pytest                                             # 1,629 tests
+pytest                                             # 1,630 tests
 PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
 # PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
 ```

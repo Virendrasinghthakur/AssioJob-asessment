@@ -19,7 +19,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Full test suite: 1,629 passed (Sat 26 Dec). About one minute on a local Postgres; run it in parts on Neon.
+Full test suite: 1,630 passed (Sat 26 Dec). About one minute on a local Postgres; run it in parts on Neon.
 
 ## Done on 25 and 26 Dec
 

@@ -83,3 +83,17 @@ def test_access_log_keeps_other_lines_as_they_are():
     other = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 0, "plain %s", ("text?x=1",), None)
     assert NoQueryStringInAccessLog().filter(other) is True
     assert other.getMessage() == "plain text?x=1"
+
+
+def test_chat_link_uses_the_first_frontend_origin(monkeypatch):
+    import importlib
+
+    from app import config
+    try:
+        for value, expected in (("https://a.example/, https://b.example", "https://a.example"),
+                                ("", "http://localhost:5173")):
+            monkeypatch.setenv("FRONTEND_ORIGIN", value)
+            assert importlib.reload(config).CHAT_BASE_URL == expected
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)        # back to the real settings for the other tests

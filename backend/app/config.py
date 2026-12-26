@@ -38,7 +38,8 @@ OPS_CONTACT = os.getenv("OPS_CONTACT", "") or "the Dellivery support desk"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "")
 # Where the customer's chat page lives; used to build the link in an invite.
 # The fallback is the address of `npm run dev`.
-CHAT_BASE_URL = (FRONTEND_ORIGIN or "http://localhost:5173").rstrip("/")
+# FRONTEND_ORIGIN may list several sites (see cors_settings in main.py): the first one is used.
+CHAT_BASE_URL = FRONTEND_ORIGIN.split(",")[0].strip().rstrip("/") or "http://localhost:5173"
 
 # Cost model for "cost per rescued shipment" (G1). Web chat has no per-message fee;
 # on WhatsApp this would be the conversation fee.
