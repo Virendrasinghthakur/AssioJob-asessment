@@ -13,20 +13,24 @@ function MetricTile({ label, value, hint }: { label: string; value: string; hint
   );
 }
 
-/** Horizontal bars drawn with divs: one row per key, longest bar = largest count. */
+/**
+ * Horizontal bars drawn with divs: one row per key, longest bar = largest count.
+ * The rows run in two columns where there is room, so the card stays short and
+ * leaves the height to the conversations below.
+ */
 function BarBreakdown({ title, counts }: { title: string; counts: Record<string, number> }) {
   const rows = Object.entries(counts).sort((a, b) => b[1] - a[1]);
   const largest = Math.max(1, ...rows.map(([, count]) => count));
   return (
-    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5">
+    <div className="rounded-lg border border-slate-200 bg-white px-3 py-1.5">
       <div className="text-xs font-medium text-slate-500">{title}</div>
-      {rows.length === 0 && <div className="mt-2 text-sm text-slate-400">No data yet</div>}
-      <ul className="mt-1.5 space-y-1">
+      {rows.length === 0 && <div className="mt-1 text-xs text-slate-400">No data yet</div>}
+      <ul className="mt-1 gap-x-6 sm:columns-2 md:columns-1 lg:columns-2">
         {rows.map(([key, count]) => (
-          <li key={key} className="grid grid-cols-[9.5rem_1fr_2rem] items-center gap-2 text-xs" title={`${humanise(key)}: ${count}`}>
+          <li key={key} className="grid break-inside-avoid grid-cols-[8.75rem_1fr_2rem] items-center gap-2 text-xs leading-[1.125rem]" title={`${humanise(key)}: ${count}`}>
             <span className="truncate text-slate-700">{humanise(key)}</span>
-            <span className="h-2 rounded-full bg-slate-100">
-              <span className="block h-2 rounded-full bg-teal-600" style={{ width: `${(count / largest) * 100}%` }} />
+            <span className="h-1.5 rounded-full bg-slate-100">
+              <span className="block h-1.5 rounded-full bg-teal-600" style={{ width: `${(count / largest) * 100}%` }} />
             </span>
             <span className="text-right font-medium tabular-nums text-slate-900">{count}</span>
           </li>
