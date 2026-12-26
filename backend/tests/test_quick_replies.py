@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.agent import quick_replies, rules, templates
+from app.agent import quick_replies, rules
 
 LANGUAGES = ("en", "hinglish", "hi", "ta")
 WEDNESDAY = date(2026, 12, 23)
@@ -12,9 +12,9 @@ SATURDAY = date(2026, 12, 26)
 SUNDAY = date(2026, 12, 27)
 
 
-def buttons(state, language="en", pending=None, today=WEDNESDAY, reason="CUSTOMER_NOT_REACHABLE", takeover=False, last_text="", can_reattempt=True):
+def buttons(state, language="en", pending=None, today=WEDNESDAY, reason="CUSTOMER_NOT_REACHABLE", takeover=False, can_reattempt=True):
     conversation = SimpleNamespace(state=state, language=language, pending=pending or {}, human_takeover=takeover)
-    return quick_replies.for_conversation(conversation, reason, last_text, can_reattempt, today)
+    return quick_replies.for_conversation(conversation, reason, can_reattempt, today)
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -47,14 +47,6 @@ def test_no_buttons_when_the_answer_needs_typing_or_the_chat_is_over():
     assert buttons("awaiting_confirmation", takeover=True) == []
     for state in ("closed", "opted_out", "handed_to_ops", "writing"):
         assert buttons(state) == []
-
-
-@pytest.mark.parametrize("language", LANGUAGES)
-def test_no_yes_button_under_a_different_question(language):
-    """"Deliver again or return?" while a return waits for its yes: a Yes button could write the wrong thing."""
-    for key in ("no_promise", "redirect", "action_not_available"):
-        assert buttons("awaiting_confirmation", language, last_text=templates.render(key, language)) == []
-    assert len(buttons("awaiting_confirmation", language, last_text=templates.render("confirm_rto", language))) == 2
 
 
 def test_day_buttons_follow_the_question_and_the_brand():

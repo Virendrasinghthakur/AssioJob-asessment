@@ -105,14 +105,13 @@ def sse_response(channel: str) -> StreamingResponse:
 # Endpoints
 # ---------------------------------------------------------------------------
 
-async def _buttons(session: AsyncSession, conversation: Conversation, shipment: Shipment, agent_texts: list[str]) -> list[str]:
-    """The quick replies that fit the agent's newest message."""
+async def _buttons(session: AsyncSession, conversation: Conversation, shipment: Shipment) -> list[str]:
+    """The quick replies that fit the last question."""
     can_reattempt = True
     if conversation.state in ("opened", "collecting"):      # only here can a day button appear
         settings = await machine.load_brand_settings(session, shipment.brand)
         can_reattempt = "reattempt" in settings.allowed_actions
-    last_text = agent_texts[-1] if agent_texts else ""
-    return quick_replies.for_conversation(conversation, shipment.reason_code, last_text, can_reattempt)
+    return quick_replies.for_conversation(conversation, shipment.reason_code, can_reattempt)
 
 
 @router.get("/{conversation_id}")
@@ -127,7 +126,7 @@ async def get_chat(conversation_id: str, session: AsyncSession = Depends(get_ses
         "language": conversation.language,
         "brand": shipment.brand or "",
         "messages": messages,
-        "quick_replies": await _buttons(session, conversation, shipment, [m["text"] for m in messages if m["sender"] == "agent"]),
+        "quick_replies": await _buttons(session, conversation, shipment),
     }
 
 
@@ -146,7 +145,7 @@ async def post_message(conversation_id: str, body: MessageRequest,
     return {
         "messages": [events.message_dict(message) for message in replies],
         "state": conversation.state,      # lets the page lock the input once the chat is closed
-        "quick_replies": await _buttons(session, conversation, shipment, [message.text for message in replies]),
+        "quick_replies": await _buttons(session, conversation, shipment),
     }
 
 

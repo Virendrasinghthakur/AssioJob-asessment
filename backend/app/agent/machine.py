@@ -240,9 +240,9 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
         _close(session, conversation, "close_politely")
         return [_say(session, conversation, "close_politely", contact=config.OPS_CONTACT)]
     if intent == "promise_request":
-        return [_say(session, conversation, "no_promise")]
+        return _side_reply(session, conversation, shipment, "no_promise", today)
     if intent == "off_topic" and not _is_answer_to_our_question(conversation):
-        return [_say(session, conversation, "redirect")]
+        return _side_reply(session, conversation, shipment, "redirect", today)
 
     # A message we understood resets the count of unclear ones. A bare yes or
     # no does not: it only means something at the confirmation step, where it
@@ -285,7 +285,7 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, client,
 
     # The brand has switched this action off: say so, collect nothing, stay open.
     if intent in ACTIONS and intent not in settings.allowed_actions:
-        return [_say(session, conversation, "action_not_available")]
+        return _side_reply(session, conversation, shipment, "action_not_available", today)
 
     if intent == "reattempt":
         return _collect_reattempt(session, conversation, pending, parsed, today)
@@ -427,6 +427,18 @@ async def _pincode_problem(pincode: str, client: TMSClient) -> str | None:
 # ---------------------------------------------------------------------------
 # Confirmation and the TMS write
 # ---------------------------------------------------------------------------
+
+def _side_reply(session, conversation, shipment, key: str, today) -> list[Message]:
+    """Answer a side question ("give me a discount") without changing anything.
+
+    These replies can end with a question of their own. If an outcome is waiting
+    for its yes, read it back again, so that a "yes" answers that and nothing else.
+    """
+    replies = [_say(session, conversation, key)]
+    if conversation.state == "awaiting_confirmation":
+        replies.append(_ask_confirmation(session, conversation, shipment, today))
+    return replies
+
 
 def _ask_confirmation(session, conversation, shipment, today) -> Message:
     """Read the pending outcome back and ask for a yes or no."""

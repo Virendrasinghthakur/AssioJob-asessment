@@ -19,7 +19,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Test suite: 1,641 tests. Sun 27 Dec: 1,595 re-run and passed; the 46 for the state machine, write-back, jobs, db and webhook last passed on Sat 26 Dec (that code is unchanged). About one minute on a local Postgres; run it in parts on Neon.
+Test suite: 1,637 tests. Sun 27 Dec: all passed except the 28 for write-back, jobs, db and webhook, which last passed on Sat 26 Dec (that code is unchanged). Samples: 300/300. About one minute on a local Postgres; run it in parts on Neon.
 
 ## Done on 25 and 26 Dec
 
@@ -41,8 +41,8 @@ Test suite: 1,641 tests. Sun 27 Dec: 1,595 re-run and passed; the 46 for the sta
 - 27 Dec: console redesign (two rows of metrics, donuts that filter the list, tabs, collapsible panels,
   plain timeline wording) and quick-reply buttons in the chat (`agent/quick_replies.py`). Sent messages
   keep their place in the chat (`frontend/src/messageOrder.ts`).
-- Open decision: after a side question at the read-back ("give me a discount"), a typed "yes" still
-  confirms the earlier outcome, although our last question was a different one. The buttons are hidden there.
+- After a side question at the read-back ("give me a discount") the agent now repeats the read-back, so
+  a "yes" can only confirm that outcome.
 
 ## Next steps, in order
 

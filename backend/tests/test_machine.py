@@ -373,15 +373,23 @@ async def test_abuse_closes_politely_and_a_discount_demand_is_declined(session):
     assert chat.tms.calls == []
 
     # A discount demand at the read-back: declined, nothing written, and the
-    # pending re-attempt is still there for a later yes.
+    # pending re-attempt is read back again, so a later yes can only mean that.
     chat = await open_chat(session, "PROMISE1")
     await chat.say("tomorrow morning")
-    assert await chat.say("Give me 10% discount") == chat.said("no_promise")
+    read_back = chat.said("confirm_reattempt", day=chat.day(tomorrow), slot="morning")
+    assert await chat.say("Give me 10% discount") == chat.said("no_promise") + read_back
     assert chat.state == "awaiting_confirmation"
     assert chat.pending == {"intent": "reattempt", "date": "2026-12-24", "slot": "morning"}
     assert chat.tms.calls == []
     assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
     assert chat.tms.calls == ["reattempt"]
+
+    # The dangerous one: "deliver again or return?" must not be the last question
+    # while a return waits for its yes.
+    chat = await open_chat(session, "PROMISE2")
+    await chat.say("cancel the order")
+    assert await chat.say("Give me 10% discount") == chat.said("no_promise") + chat.said("confirm_rto")
+    assert chat.tms.calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +614,8 @@ async def test_brand_can_switch_actions_off_but_never_stop(session):
     # What the brand does allow still works. Asking for a switched-off action
     # at the read-back leaves the pending outcome alone.
     assert await chat.say("tomorrow morning") == chat.said("confirm_reattempt", day=chat.day(tomorrow), slot="morning")
-    assert await chat.say("mujhe nahi chahiye") == chat.said("action_not_available", "hinglish")
+    assert await chat.say("mujhe nahi chahiye") == chat.said("action_not_available", "hinglish") + chat.said(
+        "confirm_reattempt", "hinglish", day=chat.day(tomorrow, "hinglish"), slot="subah")
     assert chat.state == "awaiting_confirmation"
     assert chat.tms.calls == []
     assert await chat.say("yes") == chat.said("done_reattempt", day=chat.day(tomorrow), slot="morning")
