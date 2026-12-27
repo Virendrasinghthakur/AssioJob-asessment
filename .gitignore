@@ -10,3 +10,6 @@ data/pack/*
 *.egg-info/
 study-notes/
 eval-results/
+# Internal reports: kept on this machine only
+audit-reports/
+execution-reports/

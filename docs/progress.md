@@ -13,15 +13,14 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 1. TMS client, limiter, idempotent write-back | Done. Idempotency key now includes the conversation id |
 | 2. Agent core: dates, language, rules, templates, state machine, guard, PII | Done. Parser hardening finished |
 | 3. Eval hooks and sample harness | Done. 300/300 outcomes; Hinglish replies 82/84 in the right language |
-| 4. First deploy | **Not started.** The repo is public on GitHub; Render needs the owner |
+| 4. First deploy | API live on Render (`dellivery-ndr-api-rs7f`). The console needs a rebuild with the right `VITE_API_BASE` |
 | 5. Poller, reminder, hand-over, webhook | Done, run in a real server process |
 | 6. Frontend and its APIs | Done, run against the real backend and the real TMS sandbox |
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Test suite: 2,337 tests, all passed on Sun 27 Dec against a local Postgres (about two and a half minutes). Samples: 300/300.
-Our own evaluation (`eval/run_regression.py`): 261/294. The 33 failures are parser misreads in `agent/rules.py`, not
-fixed yet, so the evaluation step in GitHub Actions is red.
+Test suite: 2,379 tests, all passed on Sun 27 Dec against a local Postgres (about two and a half minutes). Samples: 300/300.
+Our own evaluation (`eval/run_regression.py`): 294/294, after fixing the 33 parser misreads it found.
 
 ## Done on 25 and 26 Dec
 
@@ -60,7 +59,6 @@ fixed yet, so the evaluation step in GitHub Actions is red.
 
 ## Next steps, in order
 
-0. Fix the parser misreads in `agent/rules.py` (run `eval/run_regression.py` for the list), with tests.
 1. Deploy (phase 4). Needs from the owner: a Render account connected to the GitHub repo. `render.yaml` is a blueprint for both services (untested). Region Ohio, next
    to Neon. Env vars to set on Render: `DATABASE_URL`, `TMS_API_KEY`, `GOOGLE_API_KEY`, `FRONTEND_ORIGIN`,
    `EVAL_HOOKS_ENABLED=true` (without it the graders' hooks return 404; the blueprint sets it, a service

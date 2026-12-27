@@ -10,7 +10,8 @@ Built solo for India AI Open, Round 2 (Forward Deployed Engineer build).
 **An assessment build, not a production service.** The console has no login on purpose, so the graders can use
 it. Use it with sandbox data only (see [Known gaps](#known-gaps)).
 
-- Live console, customer chat and API health: not deployed yet (see [Deployment](#deployment))
+- Live console: https://dellivery-ndr-console.onrender.com
+- API health: https://dellivery-ndr-api-rs7f.onrender.com/health (a sleeping free server can need a minute to answer)
 - Repository: https://github.com/Virendrasinghthakur/AssioJob-asessment
 - Discovery note: [docs/discovery.md](docs/discovery.md)
 - What the TMS sandbox really does: [docs/tms-notes.md](docs/tms-notes.md)
@@ -192,7 +193,7 @@ Starting the backend starts the poller, which opens a conversation for every ope
 
 ```bash
 cd backend
-pytest                                             # 2,337 tests
+pytest                                             # 2,379 tests
 PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
 PYTHONIOENCODING=utf-8 python ../eval/run_regression.py --out ../eval-results
 # PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
@@ -215,18 +216,16 @@ The second harness, `eval/run_regression.py`, is our own and stricter: 265 conve
 29 failure scenarios (TMS errors, lost answers, a STOP during an outage, two messages at once). It goes through
 the HTTP eval hooks and the real TMS client, and judges a case by what the TMS applied, not by the reply.
 
-**Result on 27 Dec 2026: 261 of 294 pass (88.8%).** The LLM was off and the TMS was a local fake.
+**Result on 27 Dec 2026: 294 of 294 pass.** The LLM was off and the TMS was a local fake. The first run gave 261; we
+then fixed the 33 misreads it had found. So this set now guards against old mistakes, and it is not an estimate of how
+the agent does on new wording.
 
-| Measure | Result |
-|---|---|
-| Conversations | 232/265 |
-| Failure scenarios | 29/29 |
-| Writes made without the customer's yes (apart from STOP) | 0 of 160 |
-| Writes with a wrong action or wrong details | 23 of 160 |
-| Time per turn | mean 172 ms, 95th percentile 372 ms |
-
-The 33 failures are all misreads in the rule parser, listed under [Known gaps](#known-gaps). The evaluation step in
-GitHub Actions stays red until they are fixed.
+| Measure | First run | Now |
+|---|---|---|
+| Conversations | 232/265 | 265/265 |
+| Failure scenarios | 29/29 | 29/29 |
+| Writes made without the customer's yes (apart from STOP) | 0 of 160 | 0 of 165 |
+| Writes with a wrong action or wrong details | 23 of 160 | 0 of 165 |
 
 Both harnesses refuse a database that is not on this machine and keep the LLM off, unless told otherwise.
 GitHub Actions runs the backend tests, the migration on an empty database, this evaluation and the frontend
@@ -272,11 +271,8 @@ After the first deploy, register the webhook:
 
 ## Known gaps
 
-- The rule parser misreads some phrases. A wrong read-back can become a wrong write if the customer answers yes:
-  - Refusing cash and offering to pay online in one message ("I don't want COD, I will pay by UPI") is read as a return.
-  - "ruko" (wait) on its own, and some addresses that contain "stop" as a place, are read as an opt-out.
-  - Mild swearing together with a request closes the chat.
-  - Some lead-in words ("Correct one is", "Naya address") stay in the first address line.
+- The rule parser knows only the words it was given, so unusual phrasing can still be misread. A wrong read-back
+  becomes a wrong write only if the customer answers yes to it.
 - The console and its API have no authentication. Phone numbers are masked on screen; addresses are shown.
   A conversation id is the customer's only "login" to the chat, and the console API lists those ids.
   So anyone who can reach the console API can read an id and then post as that customer, which can

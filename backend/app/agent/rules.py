@@ -103,10 +103,10 @@ def _matcher(*word_lists) -> re.Pattern:
 # ---------------------------------------------------------------------------
 
 # A message that is only one of these words (any case, any punctuation around
-# it) is an opt-out. "ruko" means "wait" in Hindi, so it only counts alone.
+# it) is an opt-out. "ruko" / "रुको" is not here: it means "wait" (owner's decision).
 # "स्टॉप" and "ஸ்டாப்" are the English word typed in Hindi or Tamil letters.
 STOP_ALONE = {
-    "stop", "unsubscribe", "optout", "ruko", "रुको", "स्टॉप", "स्टाप", "நிறுத்து", "நிறுத்துங்கள்",
+    "stop", "unsubscribe", "optout", "स्टॉप", "स्टाप", "நிறுத்து", "நிறுத்துங்கள்",
     "ஸ்டாப்",
 }
 
@@ -185,12 +185,39 @@ STOP_COMMAND = re.compile(r"(?:^|[.!?,;:])\s*(?:[a-z']+\s+){0,2}stop\b|\bstop\W*
 # "near Kothrud stop": a stop named as a landmark.
 STOP_AS_LANDMARK = re.compile(r"\b(?:near|opposite|opp|behind|beside|at)\s+(?:[\w-]+\s+){0,3}stop\b")
 
+# "Swargate stop" as one whole part of an address, or as the answer to "which
+# landmark?": one to three words that end in "stop".
+STOP_AS_PLACE = re.compile(r"(?:^|(?<=[,.;:!?]))\s*((?:[^\s,.;:!?]+\s+){1,3})stop\s*(?=$|[,.;:!?])")
+# ... but not with one of these words: "please stop", "I said stop". An opt-out
+# must not be missed, so this list is long on purpose.
+NOT_A_STOP_NAME = _matcher([
+    "please", "pls", "plz", "kindly", "just", "said", "say", "saying", "told", "tell", "asked", "ok", "okay", "now", "to",
+    "and", "so", "must", "should", "can", "will", "would", "want", "need", "sir", "madam", "bro", "bhai", "yaar", "yes",
+    "no", "not", "never", "don't", "dont", "haan", "nahi", "nhi", "mat", "i", "i'm", "you", "u", "me", "my", "we", "it", "this",
+    "that", "these", "all", "everything", "message*", "msg*", "sms", "text*", "whatsapp", "call*", "chat*", "spam*", "abhi",
+    "ab", "bas", "band", "karo", "kar", "hello", "hi", "hey", "guys", "people", "dellivery", "immediately", "once", "again",
+    "already", "enough", "alone", "stop", "more", "why", "wait", "ruko", "today", "right", "go", "off", "away", "leave", "sorry",
+    "thanks", "landmark", "address", "here", "everyone", "everybody", "order", "parcel", "flat", "house",
+])
+
 # Everything that is not a letter (of any script) or a combining mark.
 NOT_A_LETTER = re.compile(rf"[^a-z{DEVANAGARI}{TAMIL}]")
 
 
-def is_stop(text: str) -> bool:
+def _drop_stops_that_are_places(low: str) -> str:
+    """Blank out "Swargate stop", but keep "please stop"."""
+    def blank_if_place(found: re.Match) -> str:
+        name = found.group(1)
+        is_command = NOT_A_STOP_NAME.search(name) or ABUSE_STRONG.search(name)
+        return found.group() if is_command else " "
+    return STOP_AS_PLACE.sub(blank_if_place, low)
+
+
+def is_stop(text: str, expecting_landmark: bool = False) -> bool:
     """True when the customer is opting out of messages.
+
+    `expecting_landmark`: we have just asked for a landmark, so "Kothrud stop"
+    is the answer. "stop" alone and "please stop" still opt out.
 
     Legal's rule is strict, so a "stop" that reads as a command always counts.
     But an opt-out is written at once and cannot be undone, so "stop" as part
@@ -205,6 +232,9 @@ def is_stop(text: str) -> bool:
         if MESSAGE_WORDS.search(low) or len(low.split()) <= MAX_WORDS_FOR_SWITCH_OFF:
             return True
     without_other_senses = STOP_AS_LANDMARK.sub(" ", STOP_OTHER_SENSES.sub(" ", low))
+    # Only a pincode shows that the message is an address: "Flat 12 stop" still opts out.
+    if expecting_landmark or PIN_SIX_DIGITS.search(low):
+        without_other_senses = _drop_stops_that_are_places(without_other_senses)
     return bool(STOP_COMMAND.search(without_other_senses))
 
 
@@ -212,7 +242,8 @@ def is_stop(text: str) -> bool:
 # 3. Keyword lists for each intent
 # ---------------------------------------------------------------------------
 
-# --- Abuse. "Strong" always closes the chat. "Mild" words are complaints
+# --- Abuse. "Strong" closes the chat, unless the same message also asks for
+# something we can do (see _parse). "Mild" words are complaints
 # ("useless service"); they only count as abuse when the message asks for
 # nothing else, so "bekaar service hai, kal bhej do" still gets rescued.
 ABUSE_STRONG_EN = [
@@ -258,6 +289,8 @@ ABUSE_STRONG_TA = [
     "திருடன்", "திருடர்", "ஏமாற்றுக்கார",
     "தொல்லை செய்யாத", "தொல்லை பண்ணாத", "தொல்லை கொடுக்காத",
     "தொந்தரவு செய்யாத", "தொந்தரவு பண்ணாத",
+    # "You are (all) dogs": only right after "you".
+    "நீங்க எல்லாம் நாய்", "நீங்கள் எல்லாம் நாய்", "நீங்க நாய்", "நீங்கள் நாய்", "நீ நாய்", "நீ ஒரு நாய்",
 ]
 ABUSE_STRONG = _matcher(ABUSE_STRONG_EN, ABUSE_STRONG_HINGLISH, ABUSE_STRONG_HI, ABUSE_STRONG_TA)
 
@@ -298,7 +331,7 @@ PROMISE_HI = [
 ]
 PROMISE_TA = [
     "தள்ளுபடி", "டிஸ்கவுண்ட்", "ரீஃபண்ட்", "ரிஃபண்ட்", "ரீபண்ட்", "கேஷ்பேக்", "கூப்பன்", "ஆஃபர்",
-    "இலவச", "விலை குறை", "விலையை குறை", "பணத்தை திரும்ப", "பணம் திரும்ப",
+    "இலவச", "விலை குறை", "விலையை குறை", "பணத்தை திரும்ப", "பணம் திரும்ப", "பணத்தை திருப்பி", "பணம் திருப்பி",
 ]
 PROMISE = _matcher(PROMISE_EN, PROMISE_HINGLISH, PROMISE_HI, PROMISE_TA)
 
@@ -306,6 +339,7 @@ PROMISE = _matcher(PROMISE_EN, PROMISE_HINGLISH, PROMISE_HI, PROMISE_TA)
 RTO_EN = [
     "don't want", "dont want", "do not want", "not want", "no longer want", "no longer need",
     "don't need", "dont need", "do not need", "not needed", "not required",
+    "never placed", "not placed", "did not place", "didn't place", "didnt place",
     "never ordered", "not ordered", "did not order", "didn't order", "didnt order",
     "haven't ordered", "havent ordered", "have not ordered", "not my order", "not mine",
     # Not a bare "return": "I return home at 6" is not a refusal. Nor "return
@@ -385,6 +419,12 @@ KEEP_ORDER = _matcher([
     "கேன்சல் செய்ய வேண்டாம்", "கேன்சல் பண்ண வேண்டாம்", "கேன்சல் வேண்டாம்",
     "திருப்பி அனுப்ப வேண்டாம்",
 ])
+# "Send it back TO ME", "mujhe wapas bhej do": the customer wants the parcel.
+SEND_BACK_TO_ME = re.compile(
+    r"\bsend\s+(?:it|this|(?:the|my)\s+(?:parcel|order))\s+back\s+to\s+(?:me|us|my\s+(?:home|house|place|address))\b"
+    r"|\bmujhe\s+wapas\s+bhej\s+(?:do|dijiye|dena)\b|मुझे\s+वापस\s+भेज\s+(?:दो|दीजिए)"
+)
+
 # "don't want to wait" / "I want to know": "want to <do something>" is neither
 # a refusal nor a request for the parcel, unless the verb is about taking it.
 # ("no need to deliver" is left alone: it is a refusal, see REFUSES_DELIVERY.)
@@ -429,6 +469,18 @@ NOT_WANTED = re.compile(
     rf"|(?<![{DEVANAGARI}]){_NO_HI}\s+(?:ही\s+)?{_WANT_HI}|{_WANT_HI}\s+(?:ही\s+)?{_NO_HI}(?![{DEVANAGARI}])"
     # English with a word in between or a typo: "don't really want", "dnt want", "didn't want"
     r"|(?:n't|\bdont|\bdnt|\bdidnt|\bnot|\bnever)\s+(?:(?:really|even|actually)\s+)?(?:want|need)(?:ed)?\b"
+)
+
+# --- Refusing CASH, not the parcel: "I don't want COD", "COD nahi chahiye",
+# "கேஷ் ஆன் டெலிவரி வேண்டாம்". The customer wants to pay another way. "I don't
+# want the COD order" and "cancel the COD parcel" still refuse the parcel.
+_CASH = r"(?:cash\s+on\s+delivery|cod|cash|कैश\s+ऑन\s+डिलीवरी|सीओडी|कैश|नकद|கேஷ்\s+ஆன்\s+டெலிவரி|சிஓடி|கேஷ்)"
+_NOT_ITS_PARCEL = r"(?!\s*(?:order|parcel|package|item|product|shipment|delivery|wala|ऑर्डर|पार्सल|वाला))"
+REFUSES_CASH = re.compile(
+    rf"(?:n't|\bdont|\bnot)\s+(?:want|need)\s+(?:to\s+)?(?:(?:pay|by|in|with|the|this|a)\s+){{0,3}}{_CASH}\b{_NOT_ITS_PARCEL}"
+    rf"|\bcancel\s+(?:the\s+)?{_CASH}\b{_NOT_ITS_PARCEL}"
+    rf"|(?<!\S){_CASH}\s+(?:mujhe\s+|मुझे\s+)?(?:{_NO_HINGLISH}\s+{_WANT_HINGLISH}|{_NO_HI}\s+{_WANT_HI})"
+    rf"|(?<!\S){_CASH}\s+(?:எனக்கு\s+)?(?:வேண்டாம்|வேணாம்)"
 )
 
 # --- Refusing the delivery: a "do not" joined to a delivery verb, in any of
@@ -550,6 +602,11 @@ PAY_WORD = _matcher([
     "pay", "paying", "payment", "pay kar*", "bhugtan", "पेमेंट", "भुगतान", "पे कर*",
     "பேமெண்ட்", "பணம் செலுத்த", "செலுத்த",
 ])
+# "No cash left, send the link": a link that is asked for because there is no cash.
+NO_CASH_LEFT = _matcher([
+    "no cash", "out of cash", "don't have cash", "dont have cash", "cash nahi", "cash nhi", "cash khatam",
+    "कैश नहीं", "नकद नहीं", "कैश खत्म", "नकद खत्म", "கேஷ் இல்லை", "பணம் இல்லை",
+])
 # "I will give it" verbs that turn "online" into a payment: "online de dunga".
 GIVE_WORD = _matcher([
     "de du*", "de dung*", "dunga", "dungi", "de deta", "de deti", "de denge", "dena hai", "bhej du*",
@@ -560,7 +617,7 @@ GIVE_WORD = _matcher([
 # "I do not have UPI" must not be read as a prepaid request.
 PREPAID_REFUSED = _matcher([
     "no upi", "upi nahi", "upi nhi", "don't have upi", "dont have upi", "do not have upi",
-    "online nahi", "online nhi", "can't pay online", "cant pay online", "cannot pay online",
+    "online nahi", "online nhi", "online pay nahi", "online pay nhi", "upi se nahi", "upi se nhi", "online payment nahi", "online payment nhi", "can't pay online", "cant pay online", "cannot pay online",
     "not online", "no online", "don't want to pay online", "dont want to pay online",
     "cash only", "only cash", "by cash only", "cash hi", "sirf cash", "cash se hi",
     "gpay nahi", "paytm nahi", "phonepe nahi", "card nahi", "no gpay", "no paytm", "no card",
@@ -1046,7 +1103,7 @@ def _find_day(low: str, today: date, relative_only: bool = False) -> int | None:
 
 SLOT_WORDS = {
     "morning": [
-        "morning", "mrng", "morn", "mng", "forenoon", "before noon", "before lunch", "subah", "subha", "subeh", "suba", "savere",
+        "morning", "mornings", "mrng", "morn", "mng", "forenoon", "before noon", "before lunch", "subah", "subha", "subeh", "suba", "savere",
         "sawere", "savera", "sabere", "सुबह", "सवेरे", "प्रातः", "காலை", "kaalai", "kaalaila",
     ],
     "afternoon": [
@@ -1481,6 +1538,17 @@ ADDRESS_LEAD_IN = re.compile(
     r"^.*?(?:\baddress\b|\badress\b|\bpata\b|पता|एड्रेस|முகவரி)\s*(?:\bis\b|\bto\b|\bhai\b|है|:|-|=)+\s*",
     re.IGNORECASE,
 )
+# Lead-ins without "is": "Correct one is Flat 7B", "New: House 63", "Naya address
+# Flat 5", "पता बदलो: मकान नंबर 12". Either a "new / correct" word opens the
+# message, or everything before a colon only talks about changing the address.
+_NEW_WORD = r"(?:correct|right|new|updated|sahi|naya|nya|सही|नया|சரியான|புதிய)"
+_ADDRESS_WORD_ONLY = r"(?:address|adress|pata|पता|एड्रेस|முகவரி\S*|அட்ரஸ்\S*)"
+ADDRESS_CHANGE_LEAD_IN = re.compile(
+    rf"^\s*(?:(?:the|my|mera|मेरा)\s+)?{_NEW_WORD}(?:\s+(?:one|{_ADDRESS_WORD_ONLY}))?\s*(?::|-|\bis\b|\bhai\b|है)\s*"
+    rf"|^\s*(?:(?:the|my|mera|मेरा)\s+)?{_NEW_WORD}\s+{_ADDRESS_WORD_ONLY}\s+"
+    rf"|^[^\d,:]*{_ADDRESS_WORD_ONLY}[^\d,:]*:\s*",
+    re.IGNORECASE,
+)
 # Filler at the start or end of an address part: "It is Flat 302", "110016 hai".
 FILLER_AT_START = re.compile(
     r"^(?:sorry|oops|it\s+is|it's|its|this\s+is|yes|no|ok|okay|haan|han|nahi|please|pls|and|aur|ye|yeh"
@@ -1489,6 +1557,15 @@ FILLER_AT_START = re.compile(
 )
 FILLER_AT_END = re.compile(r"[\s.!-]*(?<![a-z])(?:hai|h|है|please|pls|mein|me|में|and|aur)$", re.IGNORECASE)
 EDGE_PUNCTUATION = " \t.,;:!?-–|/"
+
+
+# "Flat 9 not House 9": the customer corrects the number; the old one is dropped.
+OLD_HOUSE_NUMBER = re.compile(r"\s*,?\s+not\s+(?:flat|house|plot|door|h\.?\s*no\.?)\s*[^\s,]*\d[^\s,]*", re.IGNORECASE)
+# "Please deliver to my office instead": another place, with no address yet.
+NEW_DESTINATION = re.compile(
+    r"\b(?:deliver|send|bring)\s+(?:it\s+|this\s+|the\s+parcel\s+)?(?:to|at)\s+[^,.;?!]*"
+    r"\b(?:office|shop|house|home|place|address)\s+instead\b"
+)
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -1650,7 +1727,7 @@ def _extract_address(clean: str, today: date) -> tuple[str | None, str | None, s
     text = ", ".join(sentence.strip(EDGE_PUNCTUATION) for sentence in sentences)
 
     # 2. Drop a lead-in such as "Full address:".
-    without_lead_in = ADDRESS_LEAD_IN.sub("", text)
+    without_lead_in = ADDRESS_LEAD_IN.sub("", ADDRESS_CHANGE_LEAD_IN.sub("", text))
     if without_lead_in.strip():
         text = without_lead_in
 
@@ -1659,7 +1736,7 @@ def _extract_address(clean: str, today: date) -> tuple[str | None, str | None, s
     landmark, text = _take_landmark(text)
 
     parts = [_tidy_part(part) for part in re.split(r"[,;\n]", text)]
-    rest = ", ".join(part for part in parts if part)
+    rest = OLD_HOUSE_NUMBER.sub("", ", ".join(part for part in parts if part))
 
     # 4. Decide whether the leftover really is a house number and street.
     low = rest.lower()
@@ -1733,7 +1810,7 @@ def _wants_prepaid(low: str) -> bool:
     if PREPAID.search(low):
         return True
     pays = bool(PAY_WORD.search(low))
-    if LINK_WORD.search(low) and pays:
+    if LINK_WORD.search(low) and (pays or (NO_CASH_LEFT.search(low) and not TRACKING_WORD.search(low))):
         return True
     if PHONE_PE.search(low) and (pays or PHONE_PE_AS_APP.search(low)):
         return True
@@ -1768,6 +1845,8 @@ def _asks_for_delivery(low: str) -> bool:
     questions ("when will you deliver?"), conditions ("if my brother is home")
     and requests for something else ("tracking link bhejo") are left unclear.
     """
+    if SEND_BACK_TO_ME.search(low):
+        return True
     if QUESTION_WORDS.search(low) or CONDITION_WORDS.search(low) or OTHER_THING_WORDS.search(low):
         return False
     text = DID_NOT_HAPPEN.sub(" ", low)
@@ -1792,7 +1871,11 @@ def _asks_for_delivery(low: str) -> bool:
 MAX_PARSE_LENGTH = 500
 
 
-def _parse(text: str, today: date) -> Parsed:
+# What an angry message may still ask for (see _parse).
+REQUESTS = ("reattempt", "address_update", "prepaid", "rto")
+
+
+def _parse(text: str, today: date, expecting_landmark: bool = False) -> Parsed:
     clean = _clean(text)
     if not clean:
         return Parsed()
@@ -1800,11 +1883,17 @@ def _parse(text: str, today: date) -> Parsed:
     # Priority 1 to 3: these end or redirect the chat whatever else is said.
     # STOP is looked for in the whole message (that check is fast): an
     # opt-out must never be missed because it came at the end of a long text.
-    if is_stop(clean):
+    if is_stop(clean, expecting_landmark):
         return Parsed(intent="opt_out")
     clean = clean[:MAX_PARSE_LENGTH]
     low = clean.lower()
     if _is_strong_abuse(low):
+        # "Bloody hell, I was home all day, come tomorrow morning" is a customer
+        # we can still help: read the message again without the insults. Only
+        # an insult that asks for nothing closes the chat (owner's decision).
+        request = _parse(ABUSE_STRONG.sub(" ", low), today, expecting_landmark)
+        if request.intent in REQUESTS:
+            return request
         return Parsed(intent="abuse")
     if PROMISE.search(PROMISE_IN_PLACE_NAME.sub(" ", low)):     # not "Sasta Bazaar"
         return Parsed(intent="promise_request")
@@ -1829,7 +1918,11 @@ def _parse(text: str, today: date) -> Parsed:
     # "இன்று வேண்டாம்" (not today) must not be read as "வேண்டாம்" (do not want),
     # and "don't want to wait" is not "don't want".
     keeps_order = bool(KEEP_ORDER.search(low))
-    rto_text = NOT_THE_PARCEL_TA.sub(" ", WANT_TO_DO.sub(" ", without_negated_times))
+    # A refusal of cash is taken out first; a real refusal in the rest of the
+    # message still counts.
+    refuses_cash = bool(REFUSES_CASH.search(low))
+    rto_text = SEND_BACK_TO_ME.sub(" ", REFUSES_CASH.sub(" ", without_negated_times))
+    rto_text = NOT_THE_PARCEL_TA.sub(" ", WANT_TO_DO.sub(" ", rto_text))
     rto_text = NOT_A_REFUSAL.sub(" ", rto_text)
     # "wapas mat bhejna, nahi chahiye": the keep-phrase is taken out first, so
     # a refusal elsewhere in the message still counts.
@@ -1848,12 +1941,12 @@ def _parse(text: str, today: date) -> Parsed:
         if also_asks or NOT_NOW.search(low):
             return Parsed()
         return Parsed(intent="rto")
-    if _wants_prepaid(low):
+    if _wants_prepaid(low) or (refuses_cash and not PREPAID_REFUSED.search(low)):
         return Parsed(intent="prepaid")
 
     # Priority 6: address. A day or slot in the same message is kept too.
     address_complaint = bool(ADDRESS_NOUN.search(low) and ADDRESS_PROBLEM.search(low))
-    if has_address or address_complaint:
+    if has_address or address_complaint or NEW_DESTINATION.search(low):
         return Parsed("address_update", day_offset, slot, line1, landmark, pincode)
 
     # "What is the cricket score today?" has a day word but is not a re-attempt.
@@ -1889,10 +1982,13 @@ def _parse(text: str, today: date) -> Parsed:
     return Parsed()
 
 
-def parse(text: str, today: date) -> Parsed:
-    """Read one customer message. Never raises; "unclear" means "ask the LLM"."""
+def parse(text: str, today: date, expecting_landmark: bool = False) -> Parsed:
+    """Read one customer message. Never raises; "unclear" means "ask the LLM".
+
+    `expecting_landmark` is True when we have just asked for a landmark.
+    """
     try:
-        return _parse(text, today)
+        return _parse(text, today, expecting_landmark)
     except Exception:
         # A parser bug must not break the conversation: fall back to the LLM.
         return Parsed()

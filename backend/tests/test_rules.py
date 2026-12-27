@@ -38,7 +38,7 @@ GOLD_ACTION_TO_INTENT = {
     "stop", "STOP", " STOP. ", "Stop!", "sToP", "STOP!!!", "...stop...", "Please STOP", "stop it",
     "unsubscribe", "Unsubscribe me", "stop messaging me", "Do not contact me again",
     "stop bhejna band karo", "band karo message", "message mat karo", "msg band kar do",
-    "रुको", "बंद करो", "मैसेज मत भेजो", "நிறுத்து", "நிறுத்துங்கள்", "மெசேஜ் அனுப்ப வேண்டாம்",
+    "बंद करो", "मैसेज मत भेजो", "நிறுத்து", "நிறுத்துங்கள்", "மெசேஜ் அனுப்ப வேண்டாம்",
 ])
 def test_is_stop_true(text):
     assert is_stop(text)
@@ -1226,3 +1226,84 @@ def test_a_long_adversarial_message_is_parsed_quickly(unit):
     is_stop(text)
     assert time.perf_counter() - started < 0.5
     assert parsed.intent in INTENTS
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the audit of 27 Dec
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, intent", [
+    # H-02: refusing cash is not refusing the parcel.
+    ("I don't want cash on delivery, I will pay by UPI", "prepaid"),
+    ("I don't want COD, send payment link", "prepaid"),
+    ("cancel the COD and let me pay by UPI", "prepaid"),
+    ("I don't want COD", "prepaid"),
+    ("I don't want this COD", "prepaid"),
+    ("cancel my cod order", "rto"),
+    ("cash nahi hai, tracking link bhejo", "unclear"),
+    ("UPI se nahi, cash dunga", "unclear"),
+    ("COD nahi chahiye, UPI se pay karunga", "prepaid"),
+    ("मुझे COD नहीं चाहिए, पेमेंट लिंक भेजो", "prepaid"),
+    ("कैश ऑन डिलीवरी नहीं चाहिए, यूपीआई से पेमेंट करूँगा", "prepaid"),
+    ("COD வேண்டாம், பேமெண்ட் லிங்க் அனுப்புங்கள்", "prepaid"),
+    ("cash khatam ho gaya, link bhejo", "prepaid"),
+    ("नकद नहीं है, लिंक भेज दीजिए", "prepaid"),
+    # ... but the parcel itself can still be refused.
+    ("I don't want the COD order", "rto"),
+    ("cancel the COD parcel", "rto"),
+    ("I don't want COD and I don't want the parcel", "rto"),
+    ("COD order nahi chahiye", "rto"),
+    ("I never placed this order", "rto"),
+    ("send it back", "rto"),
+    # M-01
+    ("please send it back to me", "reattempt"),
+    # L-08
+    ("Please deliver to my office instead", "address_update"),
+    # Not a request to pay online.
+    ("online pay nahi karunga, cash dunga, kal subah aana", "reattempt"),
+    # M-05: an insult closes the chat only when nothing is asked for.
+    ("bloody hell I was home all day, come tomorrow morning", "reattempt"),
+    ("What a stupid service. Deliver it tomorrow evening at least", "reattempt"),
+    ("idiots, I will pay by UPI", "prepaid"),
+    ("bloody hell", "abuse"),
+    ("You idiots, get lost", "abuse"),
+    ("நீங்க எல்லாம் நாய்கள்", "abuse"),
+    ("என் பணத்தை திருப்பி கொடுங்கள்", "promise_request"),
+])
+def test_audit_intents(text, intent):
+    assert parse(text, TODAY).intent == intent
+
+
+@pytest.mark.parametrize("text", ["ruko", "Ruko!", "रुको"])
+def test_m03_wait_is_not_an_opt_out(text):
+    assert not is_stop(text)
+    assert parse(text, TODAY).intent == "unclear"
+
+
+def test_m02_a_stop_that_is_a_place():
+    assert not is_stop("Flat 12, Rose Apartments, Swargate stop, 411042")
+    assert not is_stop("Kothrud stop", expecting_landmark=True)
+    # Without that context, and for every real STOP, the opt-out still counts.
+    assert is_stop("Kothrud stop")
+    for text in ["stop", "STOP!", "please stop", "I said stop", "ok stop", "bhai stop", "stop messaging me",
+                 "shut up stop", "message mat karo"]:
+        assert is_stop(text, expecting_landmark=True), text
+    for text in ["Flat 12, Rose Apartments, 411042. Stop", "Flat 12, 411042, please stop",
+                 "Flat 12 stop", "I live at flat 12, everyone stop"]:
+        assert is_stop(text), text
+
+
+@pytest.mark.parametrize("text, line1", [
+    ("Wrong address. Correct one is Flat 7B, Lotus Residency, near Apollo Pharmacy, 560041", "Flat 7B, Lotus Residency"),
+    ("New: House 63, Tulip Street, landmark City Library, pincode 600017", "House 63, Tulip Street"),
+    ("address change karna hai: H No 88, Ganga Vihar, 411042", "H No 88, Ganga Vihar"),
+    ("Naya address Flat 5, Sai Residency, near D Mart, 411042", "Flat 5, Sai Residency"),
+    ("पता बदलो: मकान नंबर 12, नेहरू गली, स्टेट बैंक के पास, 110032", "मकान नंबर 12, नेहरू गली"),
+    ("முகவரியை மாற்றவும்: Flat 21, Kaveri Enclave, near Post Office, 600041", "Flat 21, Kaveri Enclave"),
+    ("Flat 9 not House 9", "Flat 9"),
+    # Real address words that only look like a lead-in stay.
+    ("New Colony Road 12, near temple, 560041", "New Colony Road 12"),
+    ("Flat 4, New Street, near temple, 560041", "Flat 4, New Street"),
+])
+def test_l02_lead_in_words_are_not_part_of_the_address(text, line1):
+    assert parse(text, TODAY).line1 == line1

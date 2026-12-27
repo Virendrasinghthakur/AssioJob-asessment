@@ -257,7 +257,9 @@ async def _handle_turn(session: AsyncSession, conversation: Conversation, shipme
 
     # 2. STOP comes before everything else, even during a human takeover,
     #    and whatever the brand's settings say.
-    if rules.is_stop(text):
+    #    "Kothrud stop" is a place when we have just asked for a landmark.
+    asked_for_landmark = (conversation.pending or {}).get("asking") == "landmark"
+    if rules.is_stop(text, expecting_landmark=asked_for_landmark):
         replies = await _opt_out(session, conversation, shipment, client)
         await session.commit()
         return replies
@@ -278,7 +280,7 @@ async def _handle_turn(session: AsyncSession, conversation: Conversation, shipme
 
     # 3. Rules first. At a read-back, code decides here whether the message is
     #    the customer's yes, before the LLM is even asked.
-    parsed = rules.parse(text, today)
+    parsed = rules.parse(text, today, expecting_landmark=asked_for_landmark)
     said_yes = (conversation.state == "awaiting_confirmation"
                 and _is_yes(text, parsed, conversation.pending or {}, today))
 
