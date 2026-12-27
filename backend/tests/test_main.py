@@ -1,14 +1,16 @@
 """The app shell in main.py: who may call the API from a browser (CORS), what
 the access log is allowed to contain, what happens when an endpoint crashes,
 and how the settings are read (config.py, db.py)."""
+import asyncio
 import logging
 from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI
 
-from app import config, db, main
+from app import config, db, jobs, main
 from app.main import NoQueryStringInAccessLog, add_middleware_stack
+from app.tms import client as tms_client
 
 
 def app_with_cors(frontend_origin: str) -> FastAPI:
@@ -84,6 +86,11 @@ def test_access_log_keeps_other_lines_as_they_are():
     NoQueryStringInAccessLog().filter(record)
     assert record.getMessage() == '127.0.0.1:5000 - "GET /health HTTP/1.1" 200'
 
+    # The webhook secret may travel in the URL; it must not reach the log.
+    record = access_record("/api/webhook/ndr?token=SECRET")
+    NoQueryStringInAccessLog().filter(record)
+    assert "SECRET" not in record.getMessage()
+
     # A record in some other shape passes through untouched.
     other = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 0, "plain %s", ("text?x=1",), None)
     assert NoQueryStringInAccessLog().filter(other) is True
@@ -141,18 +148,62 @@ def test_startup_warnings_name_what_is_missing_but_never_a_value(monkeypatch):
     monkeypatch.setattr(config, "DATABASE_URL", "postgresql://user:SECRET-PASSWORD@host/db")
     monkeypatch.setattr(config, "EVAL_HOOKS_ENABLED", True)
     monkeypatch.setattr(config, "TMS_API_KEY", "SECRET-KEY")
+    monkeypatch.setattr(config, "GOOGLE_API_KEY", "SECRET-KEY")
+    monkeypatch.setattr(config, "WEBHOOK_SECRET", "SECRET-TOKEN")
+    monkeypatch.delenv("RENDER", raising=False)
     assert main.startup_warnings() == []
 
     monkeypatch.setattr(config, "DATABASE_URL", "")
     monkeypatch.setattr(config, "EVAL_HOOKS_ENABLED", False)
     monkeypatch.setattr(config, "TMS_API_KEY", "")
+    monkeypatch.setattr(config, "GOOGLE_API_KEY", "")
+    monkeypatch.setattr(config, "WEBHOOK_SECRET", "")
     warnings = main.startup_warnings()
-    assert [warning.split(" ")[0] for warning in warnings] == ["DATABASE_URL", "EVAL_HOOKS_ENABLED", "TMS_API_KEY"]
+    assert [warning.split(" ")[0] for warning in warnings] == [
+        "DATABASE_URL", "EVAL_HOOKS_ENABLED", "TMS_API_KEY", "GOOGLE_API_KEY", "WEBHOOK_SECRET"]
 
     # One missing, two set: the warning must not repeat the values that are set.
     monkeypatch.setattr(config, "DATABASE_URL", "postgresql://user:SECRET-PASSWORD@host/db")
     monkeypatch.setattr(config, "TMS_API_KEY", "SECRET-KEY")
+    monkeypatch.setattr(config, "WEBHOOK_SECRET", "SECRET-TOKEN")
     assert "SECRET" not in " ".join(main.startup_warnings())
+
+
+def test_on_render_a_frontend_origin_that_cannot_work_is_reported(monkeypatch):
+    def reported(value):
+        monkeypatch.setattr(config, "FRONTEND_ORIGIN", value)
+        return [warning for warning in main.startup_warnings() if warning.startswith("FRONTEND_ORIGIN")]
+
+    monkeypatch.delenv("RENDER", raising=False)
+    assert reported("") == []                       # fine on a developer's machine
+    monkeypatch.setenv("RENDER", "true")
+    for wrong in ("", " , ", "http://localhost:5173", "https://127.0.0.1", "console.example.com",
+                  "http://console.example.com"):
+        [warning] = reported(wrong)
+        assert "console.example" not in warning
+    assert reported(" https://console.example.com/ ") == []
+
+
+async def test_shutdown_stops_the_jobs_and_closes_the_connections(monkeypatch):
+    monkeypatch.setattr(db, "SessionLocal", object())      # "a database is configured"; never used here
+    monkeypatch.setattr(db, "engine", None)
+    monkeypatch.setattr(jobs, "FIRST_POLL_DELAY_SECONDS", 0)
+    seen = []
+
+    async def slow_poll(session_factory):
+        seen.append("started")
+        try:
+            await asyncio.sleep(30)
+        finally:
+            seen.append("cancelled")
+
+    monkeypatch.setattr(jobs, "poll_ndr", slow_poll)
+    http = tms_client._shared_http()
+    async with main.lifespan(main.app):
+        await asyncio.sleep(0.2)
+        assert seen == ["started"]
+    assert seen == ["started", "cancelled"]
+    assert http.is_closed and jobs._scheduler is None
 
 
 def test_env_file_line_drops_a_trailing_comment_but_keeps_a_hash_inside_a_value():

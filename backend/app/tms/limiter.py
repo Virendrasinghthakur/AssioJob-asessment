@@ -3,6 +3,9 @@
 The sandbox allows 30 requests per fixed minute and counts failed requests too.
 We stay at 25 in any rolling minute, which can never exceed 30 in a fixed one.
 There is one limiter per API key (see client.py).
+
+RollingMinuteCap is the other kind of limit: it never waits, it says no. Our own
+endpoints use it to refuse a flood of requests.
 """
 import asyncio
 import time
@@ -41,3 +44,30 @@ class RateLimiter:
     def block_for(self, seconds: float) -> None:
         """Called on a 429: nobody may send until Retry-After has passed."""
         self._blocked_until = max(self._blocked_until, self._clock() + seconds)
+
+
+class RollingMinuteCap:
+    """Counts what happened in the last 60 seconds and refuses more than `per_minute`."""
+
+    def __init__(self, per_minute: int, clock=time.monotonic):
+        self.per_minute = per_minute
+        self._clock = clock
+        self._times: deque[float] = deque()
+
+    def allow(self) -> bool:
+        """True, and the call is counted, if there is room in the last minute."""
+        self._forget_old()
+        if len(self._times) >= self.per_minute:
+            return False
+        self._times.append(self._clock())
+        return True
+
+    def is_idle(self) -> bool:
+        """True when nothing was counted in the last minute."""
+        self._forget_old()
+        return not self._times
+
+    def _forget_old(self) -> None:
+        now = self._clock()
+        while self._times and now - self._times[0] >= 60:
+            self._times.popleft()

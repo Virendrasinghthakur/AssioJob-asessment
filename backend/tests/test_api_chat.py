@@ -157,6 +157,24 @@ async def test_chat_scenario_reschedule_without_leaking_pii(session_factory, mon
         assert "400013" not in body
 
 
+async def test_a_flood_of_messages_gets_429_but_stop_always_gets_through(session_factory, monkeypatch):
+    use_fakes(monkeypatch, chat)
+    monkeypatch.setattr(chat, "MESSAGES_PER_MINUTE", 3)
+    async with session_factory() as session:
+        one, _ = await machine.start_conversation(session, ndr_event("DLVS0002"), "test-key")
+        two, _ = await machine.start_conversation(session, ndr_event("DLVS0003"), "test-key")
+
+    async with api_client(make_app(session_factory, chat.router)) as http:
+        async def send(conversation, text):
+            return await http.post(f"/api/chat/{conversation.id}/messages", json={"text": text})
+
+        assert [(await send(one, "hello")).status_code for _ in range(4)] == [200, 200, 200, 429]
+        assert isinstance((await send(one, "hello")).json()["detail"], str)
+        assert (await send(two, "hello")).status_code == 200        # another customer is not affected
+        stopped = await send(one, "STOP")
+        assert (stopped.status_code, stopped.json()["state"]) == (200, "opted_out")
+
+
 async def test_event_stream_delivers_events_and_unsubscribes():
     stream = chat.event_stream("chat:abc", keep_alive_seconds=0.05)
 

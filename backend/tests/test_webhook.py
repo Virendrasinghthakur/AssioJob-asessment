@@ -12,7 +12,7 @@ from app import config
 from app.api import webhook
 from app.models import Conversation, Shipment
 from app.tms.client import TMSClient
-from app.tms.limiter import RateLimiter
+from app.tms.limiter import RateLimiter, RollingMinuteCap
 
 BASE = "https://tms.test"
 
@@ -28,6 +28,12 @@ class FakeTime:
 
     async def sleep(self, seconds: float) -> None:
         self.now += seconds
+
+
+@pytest.fixture(autouse=True)
+def open_webhook_with_a_fresh_allowance(monkeypatch):
+    monkeypatch.setattr(config, "WEBHOOK_SECRET", "")
+    monkeypatch.setattr(webhook, "_lookups", RollingMinuteCap(webhook.LOOKUPS_PER_MINUTE))
 
 
 @pytest.fixture
@@ -136,3 +142,34 @@ async def test_a_closed_ndr_does_not_open_a_chat(session_factory, fake_tms):
 
     async with session_factory() as session:
         assert list(await session.scalars(select(Conversation.awb))) == []
+
+
+async def test_the_secret_is_required_when_one_is_configured(monkeypatch):
+    monkeypatch.setattr(config, "WEBHOOK_SECRET", "long-random-text")
+    async with make_http(None) as http:
+        async def status(**kwargs):
+            # An empty body: a caller with the right secret gets past the check, to the 400.
+            return (await http.post("/api/webhook/ndr", json={}, **kwargs)).status_code
+
+        assert await status() == 401
+        assert await status(params={"token": "wrong"}) == 401
+        assert await status(params={"token": "ünïcode"}) == 401
+        assert await status(headers={"X-Webhook-Secret": "wrong"}) == 401
+        assert await status(params={"token": "long-random-text"}) == 400
+        assert await status(headers={"X-Webhook-Secret": "long-random-text"}) == 400
+
+
+@respx.mock
+async def test_a_flood_of_made_up_awbs_cannot_use_up_the_tms_allowance(session_factory, fake_tms, monkeypatch):
+    clock = FakeTime()
+    monkeypatch.setattr(webhook, "_lookups", RollingMinuteCap(2, clock=clock.clock))
+    lookups = respx.get(f"{BASE}/v1/ndr").respond(200, json={"data": [], "next_page": None})
+
+    async with make_http(session_factory) as http:
+        async def status(awb):
+            return (await http.post("/api/webhook/ndr", json={"awb": awb})).status_code
+
+        assert [await status(awb) for awb in ("DLVX01", "DLVX02", "DLVX03")] == [200, 200, 429]
+        assert lookups.call_count == 2              # refused before the TMS was asked
+        clock.now += 60
+        assert await status("DLVX03") == 200

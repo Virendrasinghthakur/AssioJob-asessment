@@ -13,7 +13,11 @@ How we avoid that:
 3. A row marked `done` is never sent again.
 4. If every try fails we do not know what happened, so we read the shipment
    and compare it with what we wanted.
+
+A write that is still not settled after that is picked up by two jobs in
+jobs.py, which use check_interrupted_write() and record_write_applied() below.
 """
+import asyncio
 import hashlib
 import json
 import logging
@@ -29,6 +33,9 @@ from app.tms.client import TMSClient, TMSError, TMSUnavailable
 log = logging.getLogger(__name__)
 
 UNAVAILABLE = "UNAVAILABLE"    # our own error code: the TMS could not be reached
+# The look at the shipment after an uncertain write. Short, because it comes on
+# top of the time the write itself has already used (see client.py).
+READ_BACK_TIMEOUT_SECONDS = 25.0
 
 # The fields a normal write response has. When we confirm a write by reading the
 # shipment instead, we keep the same fields so callers see one shape.
@@ -145,18 +152,43 @@ async def _send(client: TMSClient, awb: str, action: str, payload: dict, key: st
 
 async def _verify_by_reading(client: TMSClient, awb: str, action: str, payload: dict) -> WriteResult:
     try:
-        shipment = await client.get_shipment(awb)
-    except (TMSUnavailable, TMSError):
+        async with asyncio.timeout(READ_BACK_TIMEOUT_SECONDS):
+            shipment = await client.get_shipment(awb)
+    except (TMSUnavailable, TMSError, TimeoutError):
         # We cannot even read, so we still do not know whether the write was
         # applied. The row is marked `failed` and nothing sends it again by
-        # itself: the state machine hands the conversation to ops, and a person
-        # checks the shipment in the TMS.
+        # itself (except an opt-out, see retry_opt_outs in jobs.py): the state
+        # machine hands the conversation to ops, and a person checks the
+        # shipment in the TMS.
         return WriteResult(ok=False, response=None, error_code=UNAVAILABLE)
 
     if change_is_applied(action, payload, shipment):
         response = {field: shipment.get(field) for field in RESPONSE_FIELDS}
         return WriteResult(ok=True, response=response, error_code=None)
     return WriteResult(ok=False, response=None, error_code=UNAVAILABLE)
+
+
+async def check_interrupted_write(client: TMSClient, awb: str, action: str, payload: dict) -> WriteResult:
+    """Was a write that never finished applied after all? Only reads the TMS, never writes.
+
+    ok=True comes with the shipment's present state in the shape of a write
+    response. ok=False means "not there, or we could not find out".
+    """
+    return await _verify_by_reading(client, awb, action, payload)
+
+
+async def record_write_applied(session: AsyncSession, awb: str, action: str, payload: dict,
+                               scope: str, response: dict) -> None:
+    """Mark the outbox row of an interrupted write as done, because the TMS shows
+    the change. Does not commit: the caller saves it together with the conversation."""
+    row = await _find_row(session, idempotency_key(awb, action, payload, scope))
+    if row is None or row.status == "done":
+        return                  # nothing to correct, and the timeline already has its event
+    row.status = "done"
+    row.response = response
+    row.error_code = None
+    session.add(TimelineEvent(awb=awb, type="tms_write_done",
+                              detail=_timeline_detail(action, payload, "done", None)))
 
 
 async def _find_row(session: AsyncSession, key: str) -> TmsWrite | None:

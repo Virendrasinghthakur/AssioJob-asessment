@@ -1,4 +1,5 @@
 """TMS client and limiter tests. respx fakes the TMS; no real waiting happens."""
+import asyncio
 import logging
 
 import httpx
@@ -161,6 +162,55 @@ async def test_the_pincode_is_not_logged_when_a_check_fails(client, caplog):
     assert "/v1/pincodes/******" in caplog.text
 
 
+def test_retry_after_is_always_a_sensible_wait():
+    def seconds(value):
+        return client_module._retry_after_seconds(httpx.Response(429, headers={"Retry-After": value}))
+
+    assert seconds("53") == 53
+    assert seconds("86400") == client_module.MAX_RETRY_AFTER
+    assert seconds("-5") == seconds("0") == 1
+    for useless in ("inf", "-inf", "nan", "soon", "", "Wed, 21 Oct 2026 07:28:00 GMT"):
+        assert seconds(useless) == client_module.DEFAULT_RETRY_AFTER
+    assert client_module._retry_after_seconds(httpx.Response(429)) == client_module.DEFAULT_RETRY_AFTER
+
+
+@respx.mock
+async def test_429s_do_not_use_up_the_tries_but_are_bounded(client):
+    limited = httpx.Response(429, headers={"Retry-After": "1"})
+    route = respx.get(f"{BASE}/v1/shipments/A1").mock(side_effect=[
+        limited, limited, limited, httpx.Response(500), httpx.Response(500), limited, httpx.Response(500),
+        httpx.Response(200, json={"awb": "A1"}),
+    ])
+    assert await client.get_shipment("A1") == {"awb": "A1"}
+    assert route.call_count == 8
+
+    route = respx.get(f"{BASE}/v1/shipments/A2").mock(return_value=limited)
+    with pytest.raises(TMSUnavailable):
+        await client.get_shipment("A2")
+    assert route.call_count == client_module.MAX_RATE_LIMIT_WAITS + 1
+
+
+@respx.mock
+async def test_one_operation_ends_in_time_as_unavailable(client, monkeypatch):
+    monkeypatch.setattr(client_module, "OPERATION_TIMEOUT_SECONDS", 0.05)
+
+    async def never_answers(request):
+        await asyncio.sleep(30)
+
+    respx.post(f"{BASE}/v1/shipments/A1/rto").mock(side_effect=never_answers)
+    with pytest.raises(TMSUnavailable):
+        await client.write("A1", "rto", {"reason": "x"}, "key-1")
+
+    # Queueing behind the rate limit counts too, and the queue still works afterwards.
+    respx.get(f"{BASE}/v1/shipments/A2").respond(200, json={"awb": "A2"})
+    waiting = TMSClient("k", base_url=BASE)
+    waiting.limiter.block_for(0.2)
+    with pytest.raises(TMSUnavailable):
+        await waiting.get_shipment("A2")
+    await asyncio.sleep(0.2)
+    assert await waiting.get_shipment("A2") == {"awb": "A2"}
+
+
 # ---- writes ------------------------------------------------------------------
 
 @respx.mock
@@ -237,6 +287,17 @@ async def test_iter_ndr_pauses_between_pages_when_asked(client, fake_time):
         200, json={"data": [], "next_page": pages[request.url.params["page"]]}))
     assert [event async for event in client.iter_ndr(pause_seconds=3)] == []
     assert fake_time.sleeps == [3, 3]      # before pages 2 and 3, not before the first or after the last
+
+
+@respx.mock
+async def test_an_ndr_answer_without_a_list_of_events_means_unavailable(client):
+    route = respx.get(f"{BASE}/v1/ndr")
+    for body in ({}, {"data": None}, {"data": "x"}, {"data": ["x"]}):
+        route.respond(200, json=body)
+        with pytest.raises(TMSUnavailable):
+            await client.get_ndr("A1")
+        with pytest.raises(TMSUnavailable):
+            [event async for event in client.iter_ndr()]
 
 
 # ---- one client per key ----------------------------------------------------------

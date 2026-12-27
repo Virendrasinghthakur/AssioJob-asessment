@@ -2,12 +2,18 @@
 
 The webhook is only a speed-up. The TMS team said it drops events, so the poller
 in jobs.py stays the source of truth: anything missed here is picked up by the
-next sweep. That is also why every failure below answers 200 and moves on.
+next sweep. That is also why a failed lookup below answers 200 and moves on.
+
+Who may call it: the TMS signs nothing, so we cannot prove a request is from it.
+If WEBHOOK_SECRET is set, the caller must send it, either in the URL we register
+(`/api/webhook/ndr?token=...`) or in the header X-Webhook-Secret. The access log
+drops query strings (main.py), so the token is not logged.
 
 The real `ndr.created` payload is still unknown (docs/tms-notes.md), so several
 likely shapes are accepted and the top-level keys of each payload are logged.
 """
 import asyncio
+import hmac
 import logging
 import re
 
@@ -17,6 +23,7 @@ from sqlalchemy import select
 from app import config, db, jobs
 from app.models import Conversation
 from app.tms.client import TMSError, TMSUnavailable, get_client
+from app.tms.limiter import RollingMinuteCap
 
 log = logging.getLogger(__name__)
 
@@ -27,8 +34,13 @@ WRAPPER_KEYS = ("data", "ndr", "payload")
 # The fetch shares the rate limiter with the poller and could wait behind a
 # sweep. The TMS must get its answer quickly, so we give up after this long.
 FETCH_TIMEOUT_SECONDS = 10
+# TMS lookups a flood of webhook calls may cause per minute. They share 25
+# requests a minute with the poller and with customers' confirmed writes. A real
+# burst above this is not lost: the poller finds those events.
+LOOKUPS_PER_MINUTE = 10
+_lookups = RollingMinuteCap(LOOKUPS_PER_MINUTE)
 # What an AWB looks like: letters and digits only (the sandbox uses 13, e.g.
-# DLVB870100000). The endpoint has no authentication, so anything else is
+# DLVB870100000). The endpoint may be open to anyone, so anything else is
 # refused before it can reach the TMS, the database or a log line.
 AWB_SHAPE = re.compile(r"[A-Za-z0-9]{6,40}")
 
@@ -40,6 +52,8 @@ def get_session_factory():
 
 @router.post("/ndr")
 async def ndr_created(request: Request, session_factory=Depends(get_session_factory)) -> dict:
+    if not _has_the_secret(request):
+        raise HTTPException(status_code=401, detail="the webhook secret is missing or wrong")
     try:
         body = await request.json()
     except ValueError:
@@ -59,6 +73,15 @@ async def ndr_created(request: Request, session_factory=Depends(get_session_fact
 
     started = await _ingest(session_factory, awb)
     return {"received": True, "started": started}
+
+
+def _has_the_secret(request: Request) -> bool:
+    if not config.WEBHOOK_SECRET:
+        return True             # not configured: open, with a warning at start-up
+    given = request.query_params.get("token") or request.headers.get("X-Webhook-Secret") or ""
+    # compare_digest takes the same time wherever the first difference is, so the
+    # secret cannot be guessed letter by letter from the response time.
+    return hmac.compare_digest(given.encode("utf-8"), config.WEBHOOK_SECRET.encode("utf-8"))
 
 
 def _find_ndr(body: dict, depth: int = 0) -> dict | None:
@@ -90,7 +113,9 @@ async def _ingest(session_factory, awb: str) -> bool:
         # handle must not spend one of the 25 TMS requests per minute.
         if await _has_conversation(session_factory, awb):
             return False
-        # The endpoint has no authentication, so we take only the AWB from the
+        if not _lookups.allow():
+            raise HTTPException(status_code=429, detail="too many new shipments in the last minute, try again later")
+        # We cannot be sure who sent this, so we take only the AWB from the
         # request and read the event itself from the TMS. A forged request can
         # then at worst make us look up a real AWB a little earlier.
         ndr = await _fetch_ndr(awb)
@@ -102,6 +127,8 @@ async def _ingest(session_factory, awb: str) -> bool:
             log.info("ndr webhook: the NDR is closed, nothing to do")
             return False
         return await jobs.ingest_ndr(session_factory, ndr, config.TMS_API_KEY)
+    except HTTPException:
+        raise                   # the 429 above is an answer, not a failure
     except Exception as exc:
         # Type only: a database error message can contain the row (PII).
         log.error("ndr webhook: ingest failed: %s", type(exc).__name__)

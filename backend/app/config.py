@@ -60,11 +60,25 @@ REMINDER_AFTER_MINUTES = int(os.getenv("REMINDER_AFTER_MINUTES", "30"))
 HANDOFF_AFTER_MINUTES = int(os.getenv("HANDOFF_AFTER_MINUTES", "60"))
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 OPS_CONTACT = os.getenv("OPS_CONTACT", "") or "the Dellivery support desk"
+# Optional. When set, every webhook call must carry it (see api/webhook.py).
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+
+
+def split_origins(value: str) -> list[str]:
+    """FRONTEND_ORIGIN as a list of sites. Several are separated by commas.
+
+    Spaces and a trailing slash are removed: a browser sends its origin without
+    them, and the match must be exact.
+    """
+    origins = [origin.strip().rstrip("/") for origin in value.split(",")]
+    return [origin for origin in origins if origin]
+
+
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "")
 # Where the customer's chat page lives; used to build the link in an invite.
 # The fallback is the address of `npm run dev`.
-# FRONTEND_ORIGIN may list several sites (see cors_settings in main.py): the first one is used.
-CHAT_BASE_URL = FRONTEND_ORIGIN.split(",")[0].strip().rstrip("/") or "http://localhost:5173"
+# FRONTEND_ORIGIN may list several sites: the first one is used.
+CHAT_BASE_URL = (split_origins(FRONTEND_ORIGIN) or ["http://localhost:5173"])[0]
 
 # Cost model for "cost per rescued shipment" (G1). Web chat has no per-message fee;
 # on WhatsApp this would be the conversation fee.

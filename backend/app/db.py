@@ -46,7 +46,20 @@ def make_engine(url: str, poolclass=None, pool_size: int = 5, max_overflow: int 
     )
 
 
-engine = make_engine(config.DATABASE_URL) if config.DATABASE_URL else None
+# How long we wait for the database, in seconds. Without a limit one stuck query
+# holds its connection for ever, and there are only 15. Both are kept by the
+# driver on our side. A server setting (statement_timeout) would do the same, but
+# Neon's pooled endpoint may refuse it. They are given here and not inside
+# make_engine, so that a slow migration (alembic/env.py) is not cut off.
+CONNECT_TIMEOUT_SECONDS = 10
+COMMAND_TIMEOUT_SECONDS = 30
+
+
+def make_app_engine(url: str):
+    return make_engine(url, timeout=CONNECT_TIMEOUT_SECONDS, command_timeout=COMMAND_TIMEOUT_SECONDS)
+
+
+engine = make_app_engine(config.DATABASE_URL) if config.DATABASE_URL else None
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False) if engine else None
 
 

@@ -12,9 +12,10 @@ import respx
 from sqlalchemy import func, select
 
 from app import config, db, jobs
-from app.models import Conversation, Message, Shipment, TimelineEvent, utcnow
+from app.models import Conversation, Message, Shipment, TimelineEvent, TmsWrite, utcnow
 from app.tms.client import TMSClient
 from app.tms.limiter import RateLimiter
+from app.tms.writeback import idempotency_key
 
 BASE = "https://tms.test"
 
@@ -68,8 +69,9 @@ async def add_conversation(session, awb: str, now, minutes_old: int, reminded_ag
     session.add(Shipment(awb=awb, reason_code="CUSTOMER_NOT_REACHABLE", brand="Wakefit",
                          customer_name="Asha Rao", tms_api_key="test-key"))
     await session.flush()
+    fields = {"tms_api_key": "test-key", "pending": {}, **fields}
     session.add(Conversation(
-        id=awb, awb=awb, tms_api_key="test-key", pending={},
+        id=awb, awb=awb,
         created_at=now - timedelta(minutes=minutes_old),
         reminder_sent_at=None if reminded_ago is None else now - timedelta(minutes=reminded_ago),
         last_customer_message_at=None if replied_ago is None else now - timedelta(minutes=replied_ago),
@@ -252,6 +254,162 @@ async def test_interrupted_write_is_handed_to_ops(session_factory, monkeypatch):
     assert details == [{"reason": "write_interrupted"}]
 
 
+@respx.mock
+async def test_interrupted_write_is_finished_when_the_tms_shows_the_change(session_factory, fake_tms):
+    now = utcnow()
+    slot = {"intent": "reattempt", "date": "2026-12-24", "slot": "morning"}
+    payload = {"date": "2026-12-24", "slot": "morning", "note": "Rescheduled by the customer on chat"}
+    async with session_factory() as session:
+        for awb, pending, fields in (
+            ("APPLIED", slot, {}),
+            ("NOT_THERE", slot, {}),
+            ("NO_ANSWER", {"intent": "rto"}, {}),
+            ("DESK_APPLIED", {"intent": "rto"}, {"human_takeover": True}),
+            ("DESK_NOT_THERE", {"intent": "rto"}, {"human_takeover": True}),
+        ):
+            await add_conversation(session, awb, now, minutes_old=40, replied_ago=10, state="writing",
+                                   pending=pending, **fields)
+        # The outbox row the interrupted write left behind.
+        session.add(TmsWrite(awb="APPLIED", action="reattempt", payload=payload, status="pending", attempts=1,
+                             idempotency_key=idempotency_key("APPLIED", "reattempt", payload, "APPLIED")))
+        await session.commit()
+
+    # respx fails on any call that is not listed here, so no write can be sent.
+    booked = {"next_attempt": {"date": "2026-12-24", "slot": "morning"}, "status": "REATTEMPT_SCHEDULED"}
+    respx.get(f"{BASE}/v1/shipments/APPLIED").respond(200, json=booked)
+    respx.get(f"{BASE}/v1/shipments/NOT_THERE").respond(200, json={"next_attempt": None, "status": "NDR"})
+    respx.get(f"{BASE}/v1/shipments/NO_ANSWER").respond(500)
+    respx.get(f"{BASE}/v1/shipments/DESK_APPLIED").respond(200, json={"status": "RTO_CONFIRMED"})
+    respx.get(f"{BASE}/v1/shipments/DESK_NOT_THERE").respond(200, json={"status": "NDR"})
+
+    assert await jobs.hand_over_interrupted_writes(session_factory, now=now) == 3
+    assert await jobs.hand_over_interrupted_writes(session_factory, now=now) == 0
+
+    rows = await conversations_by_awb(session_factory)
+    assert {awb: (row.state, row.outcome) for awb, row in rows.items()} == {
+        "APPLIED": ("closed", "reattempt"),
+        "NOT_THERE": ("handed_to_ops", None),
+        "NO_ANSWER": ("handed_to_ops", None),
+        "DESK_APPLIED": ("closed", "rto"),
+        "DESK_NOT_THERE": ("handed_to_ops", None),
+    }
+    assert rows["APPLIED"].resolved_at is not None
+    async with session_factory() as session:
+        [write] = await session.scalars(select(TmsWrite))
+        messages = await session.scalars(select(Message.conversation_id))
+        # One message each, and none where a person from the desk has the chat.
+        assert sorted(messages) == ["APPLIED", "NOT_THERE", "NO_ANSWER"]
+    assert (write.status, write.attempts, write.response["status"]) == ("done", 1, "REATTEMPT_SCHEDULED")
+
+
+@respx.mock
+async def test_interrupted_write_is_left_alone_when_the_customer_writes_during_the_check(session_factory, fake_tms):
+    now = utcnow()
+    async with session_factory() as session:
+        await add_conversation(session, "BACK", now, minutes_old=40, replied_ago=10, state="writing",
+                               pending={"intent": "rto"})
+        await session.commit()
+
+    async def customer_writes_meanwhile(request):
+        async with session_factory() as session:
+            conversation = await session.get(Conversation, "BACK")
+            conversation.state = "collecting"
+            await session.commit()          # would hang if the job held the row lock during the call
+        return httpx.Response(200, json={"status": "RTO_CONFIRMED"})
+
+    respx.get(f"{BASE}/v1/shipments/BACK").mock(side_effect=customer_writes_meanwhile)
+    assert await jobs.hand_over_interrupted_writes(session_factory, now=now) == 0
+    assert (await conversations_by_awb(session_factory))["BACK"].state == "collecting"
+    assert await count(session_factory, Message) == 0
+
+
+# ---- opt-out -------------------------------------------------------------------
+
+async def test_a_stop_counts_for_every_conversation_of_the_shipment(session_factory, monkeypatch):
+    monkeypatch.setattr(config, "REMINDER_AFTER_MINUTES", 30)
+    monkeypatch.setattr(config, "HANDOFF_AFTER_MINUTES", 60)
+    now = utcnow()
+    long_ago = now - timedelta(minutes=90)
+    async with session_factory() as session:
+        await add_conversation(session, "S1", now, minutes_old=100, state="opted_out", opted_out=True)
+        await session.flush()
+        for name, key, reminded in (("NEW", "test-key", None), ("NEW_REMINDED", "test-key", long_ago),
+                                    ("OTHER_TENANT", "other-key", None)):
+            session.add(Conversation(id=name, awb="S1", tms_api_key=key, pending={},
+                                     created_at=long_ago, reminder_sent_at=reminded))
+        await session.commit()
+
+    assert await jobs.send_reminders(session_factory, now=now) == 1       # only the other tenant's customer
+    assert await jobs.hand_over_silent(session_factory, now=now) == 0
+    async with session_factory() as session:
+        assert list(await session.scalars(select(Message.conversation_id))) == ["OTHER_TENANT"]
+
+
+@respx.mock
+async def test_opt_outs_that_did_not_reach_the_tms_are_sent_again(session_factory, fake_tms):
+    now = utcnow()
+
+    def write_row(awb, status, attempts, minutes_ago, error_code=None):
+        return TmsWrite(awb=awb, action="opt-out", payload={}, status=status, attempts=attempts,
+                        error_code=error_code, updated_at=now - timedelta(minutes=minutes_ago),
+                        idempotency_key=idempotency_key(awb, "opt-out", {}, awb))
+
+    async with session_factory() as session:
+        for awb in ("MISSING", "FAILED", "PENDING", "DONE", "REFUSED", "TOO_OFTEN", "JUST_TRIED", "BACKING_OFF"):
+            await add_conversation(session, awb, now, minutes_old=600, replied_ago=500,
+                                   state="opted_out", opted_out=True)
+        # Said STOP a moment ago: the request itself is still sending the write.
+        await add_conversation(session, "JUST_NOW", now, minutes_old=600, replied_ago=1,
+                               state="opted_out", opted_out=True)
+        await add_conversation(session, "NOT_OPTED_OUT", now, minutes_old=600)
+        session.add_all([
+            write_row("FAILED", "failed", 1, 6, "UNAVAILABLE"),
+            write_row("PENDING", "pending", 1, 6),
+            write_row("DONE", "done", 1, 400),
+            write_row("REFUSED", "failed", 1, 400, "UNAUTHORIZED"),
+            write_row("TOO_OFTEN", "failed", jobs.OPT_OUT_MAX_ATTEMPTS, 5000, "UNAVAILABLE"),
+            write_row("JUST_TRIED", "failed", 1, 2, "UNAVAILABLE"),
+            write_row("BACKING_OFF", "failed", 4, 30, "UNAVAILABLE"),       # waits 40 minutes after 4 tries
+        ])
+        await session.commit()
+
+    route = respx.post(url__regex=rf"{BASE}/v1/shipments/\w+/opt-out").respond(200, json={"opted_out": True})
+    assert await jobs.retry_opt_outs(session_factory, now=now) == 3
+
+    sent = {call.request.url.path.split("/")[3]: call.request.headers["Idempotency-Key"] for call in route.calls}
+    assert sent == {awb: idempotency_key(awb, "opt-out", {}, awb) for awb in ("MISSING", "FAILED", "PENDING")}
+    assert await jobs.retry_opt_outs(session_factory, now=now) == 0         # all three are done now
+    assert route.call_count == 3
+    assert await count(session_factory, TmsWrite, TmsWrite.status == "done") == 4
+    assert await count(session_factory, Message) == 0                       # never a word to the customer
+
+
+@respx.mock
+async def test_an_opt_out_retry_that_fails_waits_longer_and_a_refusal_ends_it(session_factory, fake_tms):
+    now = utcnow()
+    async with session_factory() as session:
+        await add_conversation(session, "DOWN", now, minutes_old=60, state="opted_out", opted_out=True)
+        await add_conversation(session, "UNKNOWN", now, minutes_old=60, state="opted_out", opted_out=True)
+        await session.commit()
+
+    down = respx.post(f"{BASE}/v1/shipments/DOWN/opt-out").respond(500)
+    respx.get(f"{BASE}/v1/shipments/DOWN").respond(500)
+    unknown = respx.post(f"{BASE}/v1/shipments/UNKNOWN/opt-out").respond(
+        404, json={"error": {"code": "NOT_FOUND", "message": "No such shipment"}})
+
+    assert await jobs.retry_opt_outs(session_factory, now=now) == 0
+    calls_after_one_run = down.call_count
+    assert await jobs.retry_opt_outs(session_factory, now=now) == 0         # too soon for DOWN
+    assert down.call_count == calls_after_one_run
+
+    assert await jobs.retry_opt_outs(session_factory, now=now + timedelta(minutes=6)) == 0
+    assert down.call_count == 2 * calls_after_one_run
+    assert unknown.call_count == 1                                          # refused once: never again
+    async with session_factory() as session:
+        attempts = dict((await session.execute(select(TmsWrite.awb, TmsWrite.attempts))).all())
+    assert attempts == {"DOWN": 2, "UNKNOWN": 1}
+
+
 async def test_silence_job_leaves_a_conversation_alone_while_a_request_is_saving_it(session_factory, monkeypatch):
     monkeypatch.setattr(config, "REMINDER_AFTER_MINUTES", 30)
     monkeypatch.setattr(config, "HANDOFF_AFTER_MINUTES", 60)
@@ -282,10 +440,13 @@ async def test_silence_job_leaves_a_conversation_alone_while_a_request_is_saving
 async def test_scheduler_registers_the_jobs_and_survives_a_failing_job(monkeypatch):
     monkeypatch.setattr(db, "SessionLocal", object())      # "a database is configured"; never used here
     jobs.start_scheduler()
+    first = jobs._scheduler
+    jobs.start_scheduler()                                 # a second call must not run every job twice
+    assert jobs._scheduler is first
     try:
         scheduled = {job.id: job for job in jobs._scheduler.get_jobs()}
         assert set(scheduled) == {"poll_ndr", "send_reminders", "hand_over_silent",
-                                  "hand_over_interrupted_writes"}
+                                  "hand_over_interrupted_writes", "retry_opt_outs"}
         assert all(job.max_instances == 1 and job.coalesce for job in scheduled.values())
         # A run that fires late (busy event loop) must still run, not be skipped.
         assert all(job.misfire_grace_time is None for job in scheduled.values())

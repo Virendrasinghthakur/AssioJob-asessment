@@ -17,14 +17,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import events
-from app.agent import machine, quick_replies
+from app.agent import machine, quick_replies, rules
 from app.db import get_session
 from app.models import Conversation, Message, Shipment
 from app.tms.client import get_client
+from app.tms.limiter import RollingMinuteCap
 
 router = APIRouter(prefix="/api/chat")
 
 MAX_TEXT_LENGTH = 2000          # far longer than any real chat message
+MESSAGES_PER_MINUTE = 20        # per conversation; nobody types that fast
 KEEP_ALIVE_SECONDS = 20         # free hosting drops a stream that stays silent for long
 
 # no-cache: a proxy must not store the stream. X-Accel-Buffering: tells nginx-style
@@ -110,6 +112,30 @@ def sse_response(channel: str) -> StreamingResponse:
 
 
 # ---------------------------------------------------------------------------
+# Limit on customer messages
+# ---------------------------------------------------------------------------
+
+# One counter per conversation that wrote in the last minute. Each message can
+# cost an LLM call from a small free quota, so a script must not send thousands.
+# The graders' hooks (eval.py) do not use this: they are never limited.
+_message_caps: dict[str, RollingMinuteCap] = {}
+
+
+def check_message_rate(conversation_id: str, text: str) -> None:
+    """Answer 429 when a conversation sends too many messages in a minute."""
+    if rules.is_stop(text):
+        return                  # STOP must always get through
+    cap = _message_caps.get(conversation_id)
+    if cap is None:
+        # A new writer: first forget the counters nobody used in the last minute.
+        for idle in [key for key, other in _message_caps.items() if other.is_idle()]:
+            del _message_caps[idle]
+        cap = _message_caps[conversation_id] = RollingMinuteCap(MESSAGES_PER_MINUTE)
+    if not cap.allow():
+        raise HTTPException(status_code=429, detail="Too many messages in a short time. Please wait a minute and try again")
+
+
+# ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
@@ -145,6 +171,7 @@ async def post_message(conversation_id: str, body: MessageRequest,
     on it, including any write to the TMS."""
     text = clean_text(body.text)
     conversation = await load_conversation(session, conversation_id)
+    check_message_rate(conversation.id, text)       # after the lookup, so made-up ids are not counted
     shipment = await session.get(Shipment, conversation.awb)
     client = get_client(conversation.tms_api_key)     # the key this conversation started with
 

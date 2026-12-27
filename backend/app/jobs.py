@@ -4,7 +4,9 @@
 - poll_ndr          walk the TMS list of open NDRs and ingest the ones we have not seen
 - send_reminders    the single reminder after silence
 - hand_over_silent  still silent after the reminder: the NDR desk takes it
-- hand_over_interrupted_writes  a TMS write that never finished: the NDR desk checks it
+- hand_over_interrupted_writes  a TMS write that never finished: finish it if the TMS
+                    shows the change, otherwise the NDR desk checks it
+- retry_opt_outs    a STOP that never reached the TMS: tell the TMS again
 
 Every job is a plain `async def` that takes a session factory, so a test can call
 it directly. The scheduler at the bottom only decides WHEN they run.
@@ -17,11 +19,17 @@ from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import func, select
+from sqlalchemy.orm import aliased
 
 from app import config, db, events
-from app.agent.machine import hand_to_ops, send_reminder, start_conversation
-from app.models import Conversation, Shipment, utcnow
+from app.agent.dates import today_ist
+from app.agent.machine import (finish_interrupted_write, hand_to_ops, pending_write, send_reminder,
+                               start_conversation)
+from app.models import Conversation, Shipment, TimelineEvent, TmsWrite, utcnow
 from app.tms.client import TMSError, TMSUnavailable, get_client
+from app.tms.ndr import usable_ndr
+from app.tms.writeback import (UNAVAILABLE, check_interrupted_write, execute_write, idempotency_key,
+                               record_write_applied)
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +39,13 @@ WAITING_STATES = ("opened", "collecting", "awaiting_confirmation")
 # "writing" normally lasts a few seconds. A conversation still in it after this
 # long was interrupted (a restart in the middle of the write, or a failed save).
 WRITE_STUCK_AFTER_MINUTES = 5
+INTERRUPTED_PER_RUN = 20    # each one costs a TMS call; the next run (a minute later) continues
+
+# Opt-outs that did not reach the TMS. The wait doubles after every try: 5, 10,
+# 20 ... minutes. Eight tries cover about ten hours of a TMS that is down.
+OPT_OUT_RETRY_AFTER_MINUTES = 5
+OPT_OUT_MAX_ATTEMPTS = 8
+OPT_OUTS_PER_RUN = 10
 
 INGEST_CONCURRENCY = 5      # conversations started at the same time during a sweep
 BATCH_SIZE = 100            # reminders / hand-overs saved in one commit
@@ -70,10 +85,8 @@ async def ingest_ndr(session_factory, ndr: dict, tms_api_key: str) -> bool:
             existing = await session.scalar(select(Conversation.id).where(Conversation.awb == awb).limit(1))
             if existing is not None:
                 return False
-            # The state machine needs a reason code. An event without one still
-            # gets a conversation; the machine uses its general opening message.
-            ndr = {**ndr, "reason_code": ndr.get("reason_code") or "UNKNOWN"}
-            conversation, messages = await start_conversation(session, ndr, tms_api_key)   # commits
+            # An event with an odd or missing value still gets a conversation.
+            conversation, messages = await start_conversation(session, usable_ndr(ndr), tms_api_key)   # commits
     finally:
         _ingesting.discard(awb)
 
@@ -188,41 +201,27 @@ async def hand_over_silent(session_factory, now: datetime | None = None) -> int:
     return handed
 
 
-async def hand_over_interrupted_writes(session_factory, now: datetime | None = None) -> int:
-    """Hand conversations to the NDR desk when they are stuck in "writing".
+def _last_activity():
+    """When something last happened: the later of "created" and "last customer message".
 
-    The customer has already said yes and will not write again, so without this
-    job the conversation would look "in progress" for ever. We do NOT send the
-    write again from here: we cannot know whether the TMS applied it, so a
-    person looks at the shipment. Conversations a human has already taken over
-    are left alone, as in the other silence jobs. Returns how many were handed over.
+    A customer message is always later than the creation, so: the message time
+    if there is one, otherwise the creation time.
     """
-    now = now or utcnow()
-    stuck_since = now - timedelta(minutes=WRITE_STUCK_AFTER_MINUTES)
-    # The last activity of a "writing" conversation is the customer's yes.
-    query = _silent_conversations(stuck_since, states=("writing",))
-
-    handed = await _run_in_batches(session_factory, query, _hand_over_interrupted)
-    if handed:
-        log.info("handed to ops after an interrupted write: %d", handed)
-    return handed
+    return func.coalesce(Conversation.last_customer_message_at, Conversation.created_at)
 
 
-def _silent_conversations(silent_since: datetime, states: tuple = WAITING_STATES):
-    """Conversations (with their shipment) in one of `states` whose customer has
+def _silent_conversations(silent_since: datetime):
+    """Conversations (with their shipment) that wait for a customer who has
     not been active since `silent_since`. Oldest first, one batch."""
-    # Last activity = the later of "created" and "last customer message".
-    # A customer message is always later than the creation, so: the message
-    # time if there is one, otherwise the creation time.
-    last_activity = func.coalesce(Conversation.last_customer_message_at, Conversation.created_at)
     return (
         select(Conversation, Shipment)
         .join(Shipment, Shipment.awb == Conversation.awb)
         .where(
-            Conversation.state.in_(states),
+            Conversation.state.in_(WAITING_STATES),
             Conversation.opted_out.is_(False),
+            ~_said_stop_elsewhere(),
             Conversation.human_takeover.is_(False),
-            last_activity < silent_since,
+            _last_activity() < silent_since,
         )
         .order_by(Conversation.created_at)
         .limit(BATCH_SIZE)
@@ -234,6 +233,18 @@ def _silent_conversations(silent_since: datetime, states: tuple = WAITING_STATES
     )
 
 
+def _said_stop_elsewhere():
+    """SQL condition: the customer said STOP in ANY conversation of this shipment
+    (the same AWB under the same TMS key). The STOP counts for the newer ones too."""
+    other = aliased(Conversation)
+    return (
+        select(other.id)
+        .where(other.awb == Conversation.awb, other.tms_api_key == Conversation.tms_api_key,
+               other.opted_out.is_(True))
+        .exists()
+    )
+
+
 def _remind(session, conversation, shipment):
     return send_reminder(session, conversation, shipment)
 
@@ -242,11 +253,6 @@ def _hand_over(session, conversation, shipment):
     message = hand_to_ops(session, conversation, reason="no_reply")
     conversation.outcome = "no_reply"
     return message
-
-
-def _hand_over_interrupted(session, conversation, shipment):
-    # No outcome is set: we do not know whether the write reached the TMS.
-    return hand_to_ops(session, conversation, reason="write_interrupted")
 
 
 async def _run_in_batches(session_factory, query, act) -> int:
@@ -287,6 +293,186 @@ async def _run_one_batch(session_factory, query, act) -> tuple[int, list]:
     for conversation_id, message in done:
         events.publish_conversation_changed(conversation_id, [message])
     return len(rows), done
+
+
+# ---------------------------------------------------------------------------
+# A write that was interrupted (a restart between the customer's yes and "done")
+# ---------------------------------------------------------------------------
+
+async def hand_over_interrupted_writes(session_factory, now: datetime | None = None) -> int:
+    """Settle conversations that are stuck in "writing".
+
+    The customer has already said yes and will not write again, so without this
+    job the conversation would look "in progress" for ever. For each one we read
+    the shipment in the TMS:
+    - the change is there: the conversation is finished as if nothing had happened
+    - it is not there, or we cannot find out: the NDR desk takes it
+    We do NOT send the write again from here. Returns how many were handed over.
+    """
+    now = now or utcnow()
+    # The last activity of a "writing" conversation is the customer's yes.
+    stuck_since = now - timedelta(minutes=WRITE_STUCK_AFTER_MINUTES)
+    async with session_factory() as session:
+        stuck_ids = list(await session.scalars(
+            select(Conversation.id)
+            .where(*_is_stuck_writing(stuck_since))
+            .order_by(Conversation.created_at)
+            .limit(INTERRUPTED_PER_RUN)))
+
+    finished = handed = 0
+    for conversation_id in stuck_ids:
+        try:
+            write, response = await _look_for_the_change(session_factory, conversation_id)
+            result = await _settle(session_factory, conversation_id, stuck_since, write, response)
+        except Exception as exc:
+            # Never leave it stuck: a person can still sort it out. Type only, no PII.
+            log.error("could not check an interrupted write: %s", type(exc).__name__)
+            result = await _settle(session_factory, conversation_id, stuck_since, None, None)
+        finished += result == "finished"
+        handed += result == "handed_over"
+    if finished or handed:
+        log.info("interrupted writes: %d finished, %d handed to ops", finished, handed)
+    return handed
+
+
+def _is_stuck_writing(stuck_since: datetime) -> tuple:
+    # Conversations under human takeover are included: see `quiet` in _settle.
+    return (Conversation.state == "writing", Conversation.opted_out.is_(False), _last_activity() < stuck_since)
+
+
+async def _look_for_the_change(session_factory, conversation_id: str) -> tuple[tuple | None, dict | None]:
+    """Returns (write, response): the (action, payload) this conversation was
+    sending, and what the TMS shows if it was applied (otherwise None).
+
+    No database session is open during the TMS call, so nothing is locked.
+    """
+    async with session_factory() as session:
+        conversation = await session.get(Conversation, conversation_id)
+    write = pending_write(conversation, today_ist())
+    if write is None:
+        return None, None
+    action, payload = write
+    result = await check_interrupted_write(get_client(conversation.tms_api_key), conversation.awb, action, payload)
+    return write, result.response if result.ok else None
+
+
+async def _settle(session_factory, conversation_id: str, stuck_since: datetime,
+                  write: tuple | None, response: dict | None) -> str | None:
+    """Finish the conversation (`response` given) or hand it to the desk."""
+    async with session_factory() as session:
+        # Look again, now with the row locked: while we asked the TMS the
+        # customer may have written, and then this is no longer our business.
+        found = (await session.execute(
+            select(Conversation, Shipment, _said_stop_elsewhere())
+            .join(Shipment, Shipment.awb == Conversation.awb)
+            .where(Conversation.id == conversation_id, *_is_stuck_writing(stuck_since))
+            .with_for_update(skip_locked=True, of=Conversation))).first()
+        if found is None:
+            return None
+        conversation, shipment, said_stop = found
+
+        # Say nothing to the customer when a person has the chat, or when the
+        # customer has said STOP in another conversation about this shipment.
+        quiet = conversation.human_takeover or said_stop
+        messages = []
+        if response is not None:
+            await record_write_applied(session, conversation.awb, *write, scope=conversation.id, response=response)
+            if quiet:
+                _close_without_a_message(session, conversation, shipment, write[1])
+            else:
+                messages = finish_interrupted_write(session, conversation, shipment, response, today_ist())
+        elif quiet:
+            conversation.state = "handed_to_ops"
+            session.add(TimelineEvent(awb=conversation.awb, type="handed_to_ops",
+                                      detail={"reason": "write_interrupted"}))
+        else:
+            # No outcome is set: we do not know whether the write reached the TMS.
+            messages = [hand_to_ops(session, conversation, reason="write_interrupted")]
+        await session.commit()
+
+    events.publish_conversation_changed(conversation_id, messages)
+    return "finished" if response is not None else "handed_over"
+
+
+def _close_without_a_message(session, conversation, shipment, payload: dict) -> None:
+    """The write was applied, but the agent must not speak in this chat: record
+    the outcome for the console and the metrics, and tell the customer nothing."""
+    conversation.outcome = conversation.pending["intent"]
+    if conversation.outcome == "address_update":
+        shipment.address_line1 = payload["line1"]
+        shipment.landmark = payload.get("landmark")
+        shipment.pincode = payload["pincode"]
+    conversation.state = "closed"
+    conversation.resolved_at = utcnow()
+    conversation.pending = {}
+    session.add(TimelineEvent(awb=conversation.awb, type="conversation_closed",
+                              detail={"outcome": conversation.outcome}))
+
+
+# ---------------------------------------------------------------------------
+# A STOP that did not reach the TMS
+# ---------------------------------------------------------------------------
+
+async def retry_opt_outs(session_factory, now: datetime | None = None) -> int:
+    """Send opt-outs to the TMS that did not get there the first time.
+
+    On our side the customer is already opted out. This only tells the TMS, with
+    the same idempotency key as the first try, and never writes to the customer.
+    Returns how many reached the TMS.
+    """
+    now = now or utcnow()
+    done = 0
+    for conversation_id, awb, tms_api_key in await _opt_outs_due(session_factory, now):
+        try:
+            async with session_factory() as session:
+                result = await execute_write(session, get_client(tms_api_key), awb, "opt-out", {},
+                                             scope=conversation_id)
+        except Exception as exc:
+            log.error("opt-out retry failed for awb %s: %s", awb, type(exc).__name__)
+            continue
+        done += result.ok
+        events.publish_conversation_changed(conversation_id)       # the console shows the new try
+    if done:
+        log.info("opt-outs sent to the TMS late: %d", done)
+    return done
+
+
+async def _opt_outs_due(session_factory, now: datetime) -> list[tuple[str, str, str]]:
+    """(conversation id, awb, TMS key) of the opt-outs to send again, oldest first.
+
+    Two queries for any number of conversations: everyone who opted out, and
+    every opt-out write. Both are a small part of their tables.
+    """
+    async with session_factory() as session:
+        opted_out = (await session.execute(
+            select(Conversation.id, Conversation.awb, Conversation.tms_api_key, _last_activity())
+            .where(Conversation.opted_out.is_(True))
+            .order_by(_last_activity()))).all()
+        if not opted_out:
+            return []
+        writes = (await session.execute(
+            select(TmsWrite.idempotency_key, TmsWrite.status, TmsWrite.error_code, TmsWrite.attempts,
+                   TmsWrite.updated_at)
+            .where(TmsWrite.action == "opt-out"))).all()
+
+    write_by_key = {write.idempotency_key: write for write in writes}
+    due = []
+    for conversation_id, awb, tms_api_key, said_stop_at in opted_out:
+        write = write_by_key.get(idempotency_key(awb, "opt-out", {}, conversation_id))
+        if _opt_out_is_due(write, said_stop_at, now):
+            due.append((conversation_id, awb, tms_api_key))
+    return due[:OPT_OUTS_PER_RUN]
+
+
+def _opt_out_is_due(write, said_stop_at: datetime, now: datetime) -> bool:
+    first_wait = timedelta(minutes=OPT_OUT_RETRY_AFTER_MINUTES)
+    if write is None:               # stopped before the write was even noted down
+        return now - said_stop_at >= first_wait
+    if write.status == "done" or write.attempts >= OPT_OUT_MAX_ATTEMPTS:
+        return False
+    if write.status == "failed" and write.error_code != UNAVAILABLE:
+        return False                # the TMS understood and said no: asking again changes nothing
+    return now - write.updated_at >= first_wait * 2 ** max(write.attempts - 1, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -331,13 +517,17 @@ def start_scheduler() -> None:
                       minutes=1, **common)
     scheduler.add_job(_run_safely, "interval", args=[hand_over_interrupted_writes],
                       id="hand_over_interrupted_writes", minutes=1, **common)
+    scheduler.add_job(_run_safely, "interval", args=[retry_opt_outs], id="retry_opt_outs",
+                      minutes=OPT_OUT_RETRY_AFTER_MINUTES, **common)
     scheduler.start()
     _scheduler = scheduler
     log.info("scheduler started (poll every %ds)", config.POLL_INTERVAL_SECONDS)
 
 
 def stop_scheduler() -> None:
-    """Call from the FastAPI lifespan on shutdown. Does not wait for a running sweep."""
+    """Call from the FastAPI lifespan on shutdown. A job that is running is
+    cancelled, not waited for: a sweep can take minutes, and every job can be
+    stopped half-way and continues at its next run."""
     global _scheduler
     if _scheduler is not None:
         _scheduler.shutdown(wait=False)

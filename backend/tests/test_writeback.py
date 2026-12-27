@@ -4,12 +4,15 @@ respx fakes the TMS and a fake clock replaces sleeping, as in test_tms_client.py
 The tests that take `session` use the real Postgres test schema and are slow
 (about 10 seconds each), so the pure-function tests above them stay DB-free.
 """
+import asyncio
+
 import httpx
 import pytest
 import respx
 from sqlalchemy import select
 
 from app.models import TimelineEvent, TmsWrite
+from app.tms import writeback
 from app.tms.client import MAX_TRIES, TMSClient
 from app.tms.limiter import RateLimiter
 from app.tms.writeback import change_is_applied, execute_write, idempotency_key
@@ -290,6 +293,24 @@ async def test_response_lost_and_the_check_also_fails(session, client):
     assert result.error_code == "UNAVAILABLE"
     [row] = await all_rows(session, TmsWrite)
     assert (row.status, row.error_code) == ("failed", "UNAVAILABLE")
+
+
+@respx.mock
+async def test_a_write_cut_off_by_the_time_limit_is_checked_and_the_check_is_limited_too(session, client, monkeypatch):
+    monkeypatch.setattr("app.tms.client.OPERATION_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(writeback, "READ_BACK_TIMEOUT_SECONDS", 0.02)
+
+    async def never_answers(request):
+        await asyncio.sleep(30)
+
+    respx.post(REATTEMPT_URL).mock(side_effect=never_answers)
+    get = respx.get(SHIPMENT_URL).respond(200, json={**UNTOUCHED_SHIPMENT, "next_attempt": REATTEMPT})
+    assert (await execute_write(session, client, AWB, "reattempt", REATTEMPT, SCOPE)).ok is True
+    assert get.call_count == 1
+
+    get.mock(side_effect=never_answers)
+    result = await execute_write(session, client, AWB, "reattempt", REATTEMPT, "conversation-2")
+    assert (result.ok, result.error_code) == (False, "UNAVAILABLE")
 
 
 @respx.mock

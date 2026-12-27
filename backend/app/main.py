@@ -1,16 +1,20 @@
 """FastAPI app: routers, CORS and the background scheduler."""
+import asyncio
 import logging
+import os
 import traceback
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app import config, jobs
+from app import config, db, jobs
 from app.api import chat as chat_api
 from app.api import ops as ops_api
 from app.api import webhook as webhook_api
+from app.tms.client import close_shared_http
 
 # Our own loggers at INFO, so job counts and webhook payload keys show in the deploy logs.
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -52,7 +56,7 @@ def cors_settings(frontend_origin: str) -> dict:
       machine. It used to be "*", which let any website call a server whose
       owner forgot to set the variable.
     """
-    origins = [origin.strip().rstrip("/") for origin in frontend_origin.split(",") if origin.strip()]
+    origins = config.split_origins(frontend_origin)
     if origins:
         return {"allow_origins": origins}
     return {"allow_origin_regex": LOCAL_ORIGINS_REGEX}
@@ -126,16 +130,42 @@ def startup_warnings() -> list[str]:
         warnings.append("EVAL_HOOKS_ENABLED is not true: the graders' hooks under /api/eval return 404")
     if not config.TMS_API_KEY:
         warnings.append("TMS_API_KEY is empty: the poller, the webhook and 'simulate NDR' cannot reach the TMS")
+    if not config.GOOGLE_API_KEY:
+        warnings.append("GOOGLE_API_KEY is empty: the LLM fallback is off, unusual phrasing gets a clarifying question")
+    if not config.WEBHOOK_SECRET:
+        warnings.append("WEBHOOK_SECRET is empty: anyone may call the NDR webhook (limited to a few lookups a minute)")
+    if os.getenv("RENDER"):         # Render sets this itself; on a developer's machine localhost is right
+        warnings += _frontend_origin_warnings(config.FRONTEND_ORIGIN)
     return warnings
+
+
+def _frontend_origin_warnings(frontend_origin: str) -> list[str]:
+    """What is wrong with FRONTEND_ORIGIN for a live service."""
+    origins = config.split_origins(frontend_origin)
+    if not origins:
+        return ["FRONTEND_ORIGIN is not set: the browser blocks the console and chat links point at localhost"]
+    if any(urlsplit(origin).hostname in ("localhost", "127.0.0.1") for origin in origins):
+        return ["FRONTEND_ORIGIN points at localhost: it must be the public address of the console site"]
+    if any(not origin.startswith("https://") for origin in origins):
+        return ["FRONTEND_ORIGIN does not start with https://: the browser will block the console"]
+    return []
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     for warning in startup_warnings():
         log.warning("configuration: %s", warning)
-    jobs.start_scheduler()      # poller, reminders, hand-overs
-    yield
-    jobs.stop_scheduler()
+    jobs.start_scheduler()      # poller, reminders, hand-overs, opt-out retries
+    try:
+        yield
+    finally:
+        jobs.stop_scheduler()
+        # The scheduler cancels a running job in the next turns of the event loop.
+        # Let that happen before the connections the job uses are closed.
+        await asyncio.sleep(0.1)
+        await close_shared_http()       # the connections to the TMS
+        if db.engine is not None:
+            await db.engine.dispose()   # the connections to the database
 
 
 app = FastAPI(title="Dellivery NDR Rescue", lifespan=lifespan)
