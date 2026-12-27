@@ -10,7 +10,7 @@ Built solo for India AI Open, Round 2 (Forward Deployed Engineer build).
 **An assessment build, not a production service.** The console has no login on purpose, so the graders can use
 it. Use it with sandbox data only (see [Known gaps](#known-gaps)).
 
-- Live console: https://dellivery-ndr-console.onrender.com
+- Live console: https://assio-job-asessment.vercel.app
 - API health: https://dellivery-ndr-api-rs7f.onrender.com/health (a sleeping free server can need a minute to answer)
 - Repository: https://github.com/Virendrasinghthakur/AssioJob-asessment
 - Discovery note: [docs/discovery.md](docs/discovery.md)

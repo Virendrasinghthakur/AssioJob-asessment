@@ -13,7 +13,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 1. TMS client, limiter, idempotent write-back | Done. Idempotency key now includes the conversation id |
 | 2. Agent core: dates, language, rules, templates, state machine, guard, PII | Done. Parser hardening finished |
 | 3. Eval hooks and sample harness | Done. 300/300 outcomes; Hinglish replies 82/84 in the right language |
-| 4. First deploy | API live on Render (`dellivery-ndr-api-rs7f`). The console needs a rebuild with the right `VITE_API_BASE` |
+| 4. First deploy | API live on Render (`dellivery-ndr-api-rs7f`). Console live on Vercel (`frontend/vercel.json` holds the rewrite for chat links) |
 | 5. Poller, reminder, hand-over, webhook | Done, run in a real server process |
 | 6. Frontend and its APIs | Done, run against the real backend and the real TMS sandbox |
 | 7. LLM fallback, brand config, cost metric | Done |
