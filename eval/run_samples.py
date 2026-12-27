@@ -5,8 +5,12 @@ write-back, database). Only the TMS is replaced, by a small in-memory fake that
 records every write, so the run is fast and does not use the sandbox rate limit.
 
 Run from the backend folder:   .venv/Scripts/python ../eval/run_samples.py
-It uses its own Postgres schema (`ndr_eval`) and removes it afterwards.
+It uses its own Postgres schema (`ndr_eval_<process id>`) and removes it afterwards.
+
+It refuses a database that is not on this machine unless --allow-remote-db is
+given, and the LLM is off unless --use-llm is given.
 """
+import argparse
 import asyncio
 import json
 import os
@@ -26,6 +30,7 @@ from app.agent import machine  # noqa: E402
 from app.db import Base, make_engine  # noqa: E402
 from app.models import Message, Shipment, TimelineEvent  # noqa: E402
 from app.safety import guard  # noqa: E402
+from support import require_local_database  # noqa: E402
 
 SAMPLES = ROOT / "data" / "pack" / "sample_conversations.jsonl"
 SCHEMA = f"ndr_eval_{os.getpid()}"
@@ -187,5 +192,20 @@ async def main() -> None:
         print("FAIL", *failure)
 
 
+def switch_llm_off() -> None:
+    async def no_llm(*args, **kwargs):
+        return None
+
+    config.GOOGLE_API_KEY = ""
+    machine.llm.parse_message = no_llm
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Score the 300 sample conversations")
+    parser.add_argument("--allow-remote-db", action="store_true", help="run although DATABASE_URL is not on this machine")
+    parser.add_argument("--use-llm", action="store_true", help="let the Gemini fallback run (sends masked sample text to Google)")
+    options = parser.parse_args()
+    require_local_database(config.DATABASE_URL, allow_remote=options.allow_remote_db)
+    if not options.use_llm:
+        switch_llm_off()
     asyncio.run(main())

@@ -284,7 +284,13 @@ async def _handle_turn(session: AsyncSession, conversation: Conversation, shipme
 
     #    The LLM only when the rules cannot decide.
     if parsed.intent == "unclear" and not said_yes and not _is_answer_to_our_question(conversation):
-        from_llm = await llm.parse_message(text, _known_pii(shipment), today)
+        try:
+            from_llm = await llm.parse_message(text, _known_pii(shipment), today)
+        except Exception as error:
+            # parse_message promises not to raise. If it ever does, the customer
+            # still gets our clarifying question and not an error page.
+            log.error("Unexpected %s in the LLM fallback", type(error).__name__)
+            from_llm = None
         if from_llm is not None:
             parsed = from_llm
             _event(session, conversation.awb, "llm_fallback_used", {"intent": parsed.intent})

@@ -1335,3 +1335,13 @@ async def test_pending_write_and_the_time_of_the_failed_attempt(session):
                             ("not a time", None), (None, None), (5, None)]:
         await machine.start_conversation(session, {**ndr, "attempted_at": value}, "test-key")
         assert chat.shipment.attempted_at == expected
+
+
+async def test_an_error_inside_the_llm_fallback_still_gets_a_clarifying_question(session, monkeypatch):
+    async def broken(text, known_pii, today):
+        raise RuntimeError("a bug nobody expected")
+
+    monkeypatch.setattr(machine.llm, "parse_message", broken)
+    chat = await open_chat(session, "LLMBUG")
+    assert await chat.say("qwerty zxcvb") == chat.said("clarify")
+    assert chat.tms.calls == []
