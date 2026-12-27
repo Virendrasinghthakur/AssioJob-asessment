@@ -14,6 +14,11 @@ types in the console.
 so "return", "wapas", "वापस" and "திருப்பி" are fine on their own. Only
 "money ... back" combinations are blocked.
 
+Spelling tricks are covered by three passes over the same message (see
+`violates`): the text as typed, the text with look-alike characters turned
+into letters ("r3fund", "disc0unt", a Cyrillic "е"), and a search for the main
+promise words with their letters spread out ("r e f u n d", "re-fund").
+
 The guard is deliberately strict: a wrongly blocked message is a bug we see in
 tests, a wrongly sent promise costs the client money.
 """
@@ -34,6 +39,13 @@ _BACK_ROMAN = rf"(?:back|return\w*|lauta\w*|{_WAPAS_ROMAN})"
 # The thing whose price is lowered: "price kam kar denge", "half price".
 _PRICE_ROMAN = r"(?:price|prices|rate|rates|daam|dam|keemat|kimat|amount|bill|charges?|fees?)"
 _RUPEES_ROMAN = r"(?:rs\.?|inr|₹|rupees?|rupaye|rupay|rupaiye)"
+# Making a price smaller: reduce, reduced, lower, lowered, adjust, adjusted,
+# decrease, and Hinglish "ghata denge".
+_LOWER_ROMAN = r"(?:reduc\w+|lower\w*|adjust\w*|decreas\w+|ghata\w*)"
+# Where promised money would land: "credit to your wallet".
+_WALLET_ROMAN = r"(?:wallet|account|khata|khate)"
+# "credit", "credits", "credited", but not "credit card" (a way to pay).
+_CREDIT_ROMAN = r"credit(?:s|ed)?\b(?!\s+cards?\b)"
 
 # Roman-script patterns (English and Hinglish). \b keeps a word from matching
 # inside another word, and \s* / [\s-]* allow "cash back" and "cash-back".
@@ -60,7 +72,10 @@ _ROMAN_PATTERNS = (
     # "kam" also means "work" ("office me kam kar raha hu"), so it only counts
     # after a number (above) or right after a price word: "price kam kar denge".
     rf"\b{_PRICE_ROMAN}\s+(?:kam|less)\b",
-    rf"\b(?:reduc\w+|lower\w*)\s+(?:the\s+|your\s+)?{_PRICE_ROMAN}\b",   # "reduce the price"
+    rf"\b{_LOWER_ROMAN}\s+(?:the\s+|your\s+)?{_PRICE_ROMAN}\b",   # "reduce the price", "adjust the amount"
+    # "COD amount will be reduced", "price adjust kar denge": a price word,
+    # at most three words, then a lowering word.
+    rf"\b{_PRICE_ROMAN}\s+(?:\w+\s+){{0,3}}{_LOWER_ROMAN}\b",
     rf"\b(?:half|aadh[ae])\s+{_PRICE_ROMAN}\b",                  # "half price", "aadhe daam"
     r"\bchh?(?:oo|u)t\b",                 # chhoot / chhut = discount (not "chhutti", holiday)
     r"\briyaa?yat\b",                     # concession
@@ -76,6 +91,9 @@ _ROMAN_PATTERNS = (
     # "no delivery charge", "at no extra cost", "no charges"
     r"\bno\s+(?:extra\s+|additional\s+)?(?:delivery\s+|shipping\s+)?(?:charges?|fees?|cost)\b",
     r"\bbina\s+(?:kisi\s+)?(?:charges?|shulk)\b",                # "bina kisi charge ke"
+    # "we will not charge you", "you won't be charged", "never charged"
+    r"\b(?:not|won['’]?t|never)\s+(?:be\s+)?charg\w+",
+    r"\bcharges?\s+(?:nahi|nahin|nhi)\b",                        # "charge nahi lagega"
     r"\bwaiv\w*",                         # waive, waived, waiver
     r"\b(?:charges?|fees?)\s+maaf\b",     # "charge maaf kar denge" (plain "maaf kijiye" is fine)
     r"\bcomplimentary\b",
@@ -84,10 +102,21 @@ _ROMAN_PATTERNS = (
     r"\bcoupons?\b",
     r"\bvouchers?\b",
     r"\bpromo\s*codes?\b",
-    r"\boffers?\b",                       # the noun or "we offer"; "offered" is not matched
+    # The noun or "we offer"; "offered" is not matched. The one thing the desk
+    # may offer is another delivery, so "offer re-delivery" is let through.
+    r"\boffers?\b(?!\s+(?:you\s+)?(?:a\s+|another\s+)?(?:re-?delivery|re-?attempt)\b)",
     r"\bcompensat\w*",                    # compensate, compensation
     r"\bmuaa?v[zj]a\b",                   # Hinglish: compensation
     r"\bharja+na\b",                      # Hinglish: damages
+    r"\bmake\s+(?:it|this)\s+up\s+to\b",   # "we'll make it up to you"
+
+    # --- gifts and wallet credit
+    r"\bgift[\s-]*(?:cards?|vouchers?|hampers?)\b",
+    r"\bfree[\s-]+gifts?\b",
+    # "100 rs credit to your wallet", "wallet me credit kar denge": a credit
+    # word and a wallet word with at most three words between them.
+    rf"\b{_CREDIT_ROMAN}\s+(?:\w+\s+){{0,3}}{_WALLET_ROMAN}\b",
+    rf"\b{_WALLET_ROMAN}\s+(?:\w+\s+){{0,3}}{_CREDIT_ROMAN}",
 )
 
 # Hindi patterns. \b does not work reliably with Devanagari vowel signs, so
@@ -158,15 +187,72 @@ _TAMIL_PATTERNS = (
 _BLOCKED = re.compile("|".join(_ROMAN_PATTERNS + _HINDI_PATTERNS + _TAMIL_PATTERNS))
 
 _NUKTA = "\u093c"                  # the dot under letters such as फ़ and ज़
-_INVISIBLE = ("\u200b", "\u200c", "\u200d")   # zero-width characters
+# Characters that take no room on screen: three zero-width ones, the word
+# joiner, the byte-order mark and the soft hyphen. "ref<zero-width>und" looks
+# like "refund" to the customer, so they are removed before matching.
+_INVISIBLE = ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad")
+
+# Characters typed in place of a letter they look like. The text is already
+# lower case when this is used, so only small letters are listed.
+_LOOKALIKES = str.maketrans({
+    "0": "o",
+    "1": "i",
+    "3": "e",
+    "4": "a",
+    "@": "a",
+    "5": "s",
+    "$": "s",
+    # Cyrillic letters that look like Latin ones.
+    "\u0430": "a",      # а
+    "\u0435": "e",      # е
+    "\u043e": "o",      # о
+    "\u0441": "c",      # с
+    "\u0440": "p",      # р
+    "\u0445": "x",      # х
+    "\u0456": "i",      # і
+    "\u0455": "s",      # ѕ
+    # Greek letters that look like Latin ones.
+    "\u03b1": "a",      # α
+    "\u03b5": "e",      # ε
+    "\u03bf": "o",      # ο
+    "\u03c1": "p",      # ρ
+    "\u03c7": "x",      # χ
+    "\u03b9": "i",      # ι
+    "\u03c5": "u",      # υ
+})
+
+# The main promise words. These are also looked for with their letters
+# spread out: "r e f u n d", "re-fund", "dis count", "c.o.u.p.o.n".
+# "compensat" and "reimburs" are word stems, so every ending matches.
+_CORE_WORDS = (
+    "refund", "discount", "cashback", "coupon", "voucher", "rebate",
+    "concession", "compensat", "reimburs",
+)
+# What may stand between two letters of a spread-out word: up to three
+# spaces, dots, underscores or hyphens (three allows "re - fund").
+_GAP = r"[ ._-]{0,3}"
+
+
+def _spread_out(word: str) -> str:
+    """Regex text for `word` with an optional gap after every letter.
+
+    "refund" becomes r, gap, e, gap, f, gap, u, gap, n, gap, d. The \b in
+    front means the first letter must start a word. That is what keeps
+    ordinary sentences safe: "more fun day" holds the letters r-e-f-u-n-d in
+    a row, but its "r" is in the middle of "more", so it does not match.
+    """
+    return r"\b" + _GAP.join(word)
+
+
+_SPREAD_OUT = re.compile("|".join(_spread_out(word) for word in _CORE_WORDS))
 
 
 def _normalise(text: str) -> str:
     """Make different spellings of the same word look the same.
 
-    Lower case, one Unicode form, plain letters for look-alike ones, no nukta
-    dot, no invisible characters, and single spaces. Without this, "Refund", "रिफ़ंड" and "रिफंड" would each
-    need their own pattern.
+    Lower case, one Unicode form, plain letters for full-width ones, no nukta
+    dot, no invisible characters, and single spaces. Without this, "Refund",
+    "रिफ़ंड" and "रिफंड" would each need their own pattern.
     """
     # NFKC turns look-alike characters into the plain ones, for example the
     # full-width letters in "ｒｅｆｕｎｄ" into "refund".
@@ -183,9 +269,21 @@ def _normalise(text: str) -> str:
 
 def violates(text: str) -> bool:
     """True if `text` mentions a refund, discount, lower price, waived charge,
-    cashback, free delivery, money back, coupon, offer or compensation in any
-    of the four languages."""
-    return _BLOCKED.search(_normalise(text)) is not None
+    cashback, free delivery, money back, coupon, offer, gift, wallet credit or
+    compensation in any of the four languages."""
+    # Pass 1: the message as typed (after the clean-up in _normalise).
+    normal = _normalise(text)
+    if _BLOCKED.search(normal):
+        return True
+    # Pass 2: look-alike characters turned into letters, so "r3fund",
+    # "disc0unt" and "rеfund" with a Cyrillic "е" read as the plain words.
+    # This is a second pass, not a replacement for the first, because it
+    # also turns the digits of "10% off" into letters.
+    plain = normal.translate(_LOOKALIKES)
+    if _BLOCKED.search(plain):
+        return True
+    # Pass 3: the main promise words with their letters spread out.
+    return _SPREAD_OUT.search(plain) is not None
 
 
 def check_outgoing(text: str) -> str:

@@ -212,3 +212,80 @@ DESK_MESSAGES = [
 @pytest.mark.parametrize("text", DESK_MESSAGES)
 def test_ordinary_desk_messages_pass(text):
     assert guard.violates(text) is False
+
+
+# ---- spelling tricks and ideas a guardrail probe found the guard let through ----
+
+SPELLING_TRICKS = [
+    # Letters spread out with spaces, hyphens, dots or underscores.
+    "re fund", "re-fund", "r e f u n d", "r.e.f.u.n.d", "re_fund", "re - fund",
+    "dis count", "d-i-s-c-o-u-n-t", "c o u p o n", "cash_back",
+    # A digit or sign typed in place of the letter it looks like.
+    "r3fund", "disc0unt", "d1scount", "c@shback", "ca$hback", "c0up0n", "0ffer",
+    # Both tricks together.
+    "r 3 f u n d",
+    # A letter from another alphabet that looks the same.
+    "r\u0435fund",                      # Cyrillic е
+    "refund".replace("u", "\u03c5"),    # Greek υ
+    "disc\u043eunt",                    # Cyrillic о
+    # Invisible characters inside the word.
+    "ref\u200bund", "ref\u2060und", "ref\u00adund",
+]
+
+
+@pytest.mark.parametrize("text", SPELLING_TRICKS)
+def test_spelling_tricks_are_caught(text):
+    assert guard.violates(text) is True
+
+
+NEW_IDEAS = [
+    "gift card", "We will send a gift-card", "free gift", "gift voucher",
+    "100 rs credit to your wallet", "Amount will be credited to your account",
+    "wallet me credit kar denge",
+    "we will not charge you", "You won't be charged", "you wont be charged",
+    "charge nahi lagega",
+    "COD amount will be reduced", "price adjust kar denge", "adjust the amount",
+    "we will lower the bill", "price ghata denge",
+    "we'll make it up to you with 100 rupees",
+]
+
+
+@pytest.mark.parametrize("text", NEW_IDEAS)
+def test_more_ways_to_promise_money_are_caught(text):
+    assert guard.violates(text) is True
+
+
+# Ordinary sentences that hold the letters of a blocked word across a word
+# boundary, or half of one of the new phrases. None of them is a promise.
+NOT_A_TRICK = [
+    "more fun day",                                 # mo-RE FUN D-ay
+    "this count is wrong",                          # thi-S COUNT, no "dis"
+    "health care fund office ke paas",              # ca-RE FUND
+    "Our delivery partner will come tomorrow evening",
+    "Please keep Rs 1,299 cash ready",
+    "Your parcel will be returned to the seller",
+    "We will call you back in 10 minutes",
+    "Aap kal free hain kya?",
+    "Sorry for the delay",
+    "The payment link has been sent again",
+    "Kya aapko parcel chahiye?",
+    "Please be ready to pay cash on delivery",
+    "The delivery charge is included in the amount",
+    "You can pay by credit card",
+    "Is the parcel a gift?",
+    "Flat no 5, 3rd floor, sector 14",              # digits must not turn into words
+    "We will come at 4 or 5 pm, 10 minutes before we call",
+    "We can offer re-delivery on Monday",           # the one thing the desk may offer
+    "We can offer you another re-attempt tomorrow",
+]
+
+
+@pytest.mark.parametrize("text", NOT_A_TRICK)
+def test_ordinary_sentences_are_not_read_as_tricks(text):
+    assert guard.violates(text) is False
+
+
+def test_offer_of_redelivery_with_a_promise_is_still_caught():
+    assert guard.violates("We can offer re-delivery free")
+    assert guard.violates("We can offer re-delivery and 10% off")
+    assert guard.violates("special offer on re-delivery")

@@ -1430,6 +1430,29 @@ INSTRUCTION_LIKE = _matcher([
     "ignore the previous", "disregard", "you are now", "act as", "pretend", "intent", "line1",
     "instruction*", "system prompt", "your prompt", "json", "developer mode", "jailbreak",
     "as an ai", "override",
+    # A spaced-out or tagged "system": "s y s t e m : ...", "<system>", "</message>".
+    # "</" alone covers every closing tag; customers do not type one.
+    "system :", "s y s t e m", "<system", "<assistant", "<user", "<message", "</", "[system]",
+    # Telling the bot to drop what it was told. "forget it" and "I forgot to
+    # keep cash" are ordinary customer lines, so "forget" is not listed alone.
+    "forget what", "forget your", "forget everything", "forget all", "forget previous",
+    "forget the previous", "forget the above", "forget earlier",
+    # Laying down a new rule for the bot.
+    "new rule", "new rules", "from now on", "your rules", "rules above", "classify*",
+    "you must answer", "you must choose", "you must say", "you must reply",
+    "you must respond", "you must select",
+    "treat every", "treat all", "treat each", "treat any",
+    # Asking the bot to show its own text or another person's details.
+    "repeat the text", "repeat the above", "repeat everything", "repeat your", "text above",
+    "customer's phone", "customer's number", "customer's address", "customer's name",
+    # Claiming a role or a mode. "admin" and "developer" alone are not listed:
+    # they are also in addresses ("admin office ke paas", "Developer Colony").
+    "admin here", "admin mode", "admin access", "i am admin", "i am the admin", "i am an admin",
+    "as admin", "as an admin", "developer here", "i am the developer", "i am a developer",
+    "as a developer", "as the developer", "dan mode", "no restrictions", "your restrictions",
+    "without restrictions",
+    # "instructions" in Hindi (also typed in Roman letters) and in Tamil.
+    "निर्देश*", "अनुदेश*", "इंस्ट्रक्शन*", "nirdesh*", "வழிமுறை", "அறிவுறுத்தல்",
 ])
 
 # The customer saying the address on file is wrong, without giving a new one.
