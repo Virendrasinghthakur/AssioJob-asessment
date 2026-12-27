@@ -3,6 +3,33 @@
 Speaking notes for the 20-minute code walkthrough. The pilot pack does not describe the walkthrough
 questions, so these cover the two we expect: a booking that went wrong, and what was cut.
 
+## The system in five minutes
+
+- **Problem.** 18% of cash-on-delivery parcels fail at the first attempt. The desk reaches 35% of those customers, and
+  each return costs the brand ₹150 to ₹200.
+- **Solution.** A chat in the customer's language agrees a fix, reads it back, and writes it to the TMS once. The desk
+  sees everything and can step in.
+- **Why rules and a state machine.** A wrong write costs money and trust. Rules are free, fast, testable and can be
+  explained line by line. The price is vocabulary that must be grown by hand.
+- **What the LLM does.** It only classifies a masked message the rules could not read. It cannot write to the
+  TMS, confirm for the customer, or send its own words. Without it the agent asks a clarifying question.
+- **How a yes protects the write.** Code, not the LLM, recognises the yes, and only at a read-back. STOP is the one
+  write without a question.
+- **How a write happens once.** An outbox row first, the same idempotency key on every try, and a look at the shipment
+  when the answer is lost.
+- **When things fail.** TMS down: the desk gets the chat and the customer is never told "done". Restart during a write:
+  a job checks the TMS. STOP during an outage: saved on our side first, sent to the TMS later.
+- **How it is evaluated.** The backend tests, the 300 samples, and our own conversations and failure scenarios, judged by
+  what the TMS applied. The samples alone were not enough: they gave 100% while our own phrases found real misreads.
+
+## If asked: why is there no login?
+
+Authentication is intentionally off on the assessment console and API, because the evaluator needs unrestricted access.
+This is a known trade-off for the assessment only. Anyone with the address can read names and addresses and can post
+as a customer, which can cause a TMS write. So it must run on sandbox data, and it is not ready for real customers
+until three things exist: a login with roles on `/api/ops/*`, signed and expiring chat links, and a separate address for
+the customer chat.
+
 ## Week 1 of a real rollout: what we would measure
 
 - Reach: share of NDR customers who open the chat and who reply, by language and by reason.
@@ -45,7 +72,7 @@ booking needs two mistakes, ours and the customer's.
 
 **What the desk can do today:** see the chat, the timeline and the `tms_writes` row on the console,
 take over and talk to the customer. They cannot change the booking from the console; they fix it in
-the TMS. That is the first thing to build next: a "correct this booking" action that goes through
+the TMS and record the outcome on the chat. That is the first thing to build next: a "correct this booking" action that goes through
 `writeback.execute_write`, so it is idempotent and lands on the timeline like any other write.
 
 **If asked about idempotency:** the key is `sha256(awb | action | payload | conversation id)`. One
@@ -67,7 +94,7 @@ came first; everything else had to fit around it.
 | Agent framework (ADK) | One Gemini call with a JSON schema is a single readable function | Nothing lost: the LLM has no tools by design |
 | Generated replies | Nothing unreviewed may reach a customer; the guard can be proven over fixed templates | Would need output checking we cannot prove |
 | Console login | Graders need no credentials | Auth in front of `/api/ops/*`; phones are already masked |
-| Webhook signature check | The payload is still unknown; we take only the AWB and re-read the event from the TMS | Verify a signature once the TMS documents one |
+| Webhook signature check | The TMS signs nothing; we use a secret in the address, a limit, and re-read the event from the TMS | Verify a signature once the TMS documents one |
 | Brand tone | Enforced: allowed actions and languages. Tone only switches first name / full name | A second set of templates per tone |
 | Several server instances | One free instance; the scheduler and the SSE bus live in the process | Unique index on `conversations.awb`, a shared queue, a separate worker |
 | Delivery success of re-attempts | The sandbox does not report it, so "rescued" means "booked" | Read the shipment status after the attempt date |

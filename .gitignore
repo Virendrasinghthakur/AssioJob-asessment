@@ -9,3 +9,4 @@ data/pack/*
 !data/pack/.gitkeep
 *.egg-info/
 study-notes/
+eval-results/

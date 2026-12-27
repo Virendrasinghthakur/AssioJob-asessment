@@ -132,6 +132,7 @@ REMINDER_AFTER_MINUTES=30
 HANDOFF_AFTER_MINUTES=60
 POLL_INTERVAL_SECONDS=300    # one full sweep is 40 calls, about 2 minutes at our rate limit
 OPS_CONTACT=                 # shown to customers on polite close
+WEBHOOK_SECRET=              # optional; the webhook URL then needs ?token=<secret>
 FRONTEND_ORIGIN=
 CHANNEL_COST_PER_CONVERSATION_INR=0   # cost model for "cost per rescued shipment"
 LLM_COST_PER_CALL_INR=0.01

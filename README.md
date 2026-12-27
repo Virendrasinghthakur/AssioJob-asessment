@@ -7,7 +7,11 @@ watches everything on a console and can take over any chat.
 
 Built solo for India AI Open, Round 2 (Forward Deployed Engineer build).
 
-- Live: not deployed yet (see [Deployment](#deployment))
+**An assessment build, not a production service.** The console has no login on purpose, so the graders can use
+it. Use it with sandbox data only (see [Known gaps](#known-gaps)).
+
+- Live console, customer chat and API health: not deployed yet (see [Deployment](#deployment))
+- Repository: https://github.com/Virendrasinghthakur/AssioJob-asessment
 - Discovery note: [docs/discovery.md](docs/discovery.md)
 - What the TMS sandbox really does: [docs/tms-notes.md](docs/tms-notes.md)
 - Decisions and phases: [docs/plan.md](docs/plan.md). Module and HTTP contracts: [docs/contracts.md](docs/contracts.md)
@@ -53,7 +57,7 @@ flowchart LR
 | `backend/app/api/` | `eval.py` (grader hooks), `chat.py`, `ops.py`, `webhook.py` |
 | `backend/app/jobs.py` | poller, one reminder, hand-over to the desk; APScheduler inside the web process |
 | `frontend/src/` | `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx`, `pages/BrandSettings.tsx` (React, Vite, TanStack Query, Tailwind, SSE) |
-| `eval/run_samples.py` | plays the 300 sample conversations and scores the outcomes |
+| `eval/` | `run_samples.py` scores the 300 sample conversations; `run_regression.py` plays our own 265 conversations and 29 failure scenarios |
 
 ## How one customer message is handled
 
@@ -62,16 +66,17 @@ flowchart LR
 1. **Opted out?** Then nothing is stored as a reply and nothing is sent, ever.
 2. **Language.** `language.detect` picks `en`, `hinglish`, `hi` or `ta` from the script and vocabulary
    of this message. The reply uses that language (if the brand allows it).
-3. **STOP.** Checked before any other logic, even during a human takeover. It calls `/opt-out`
-   without asking for confirmation, sends one confirmation, and closes the chat for good.
+3. **STOP.** Checked before any other logic, even during a human takeover. The opt-out
+   is saved on our side first, then sent to `/opt-out`, without asking for confirmation. One confirmation is
+   sent and the chat is closed for good.
 4. **Rules.** `rules.parse` turns the text into `Parsed(intent, day_offset, slot, line1, landmark, pincode)`.
 5. **LLM fallback, only when the rules say `unclear`.** The text is masked first (`pii.mask_text`).
    Gemini must answer with a fixed JSON schema; code then checks every field, and keeps an address
    field only if the customer literally typed it. A message that may contain a new address is never
    sent. Any failure or timeout gives a templated clarifying question, never a guess.
 6. **State machine.** Validates the result (date within today + 3 days and not a Sunday, in IST;
-   6-digit pincode that `/v1/pincodes` says is serviceable; address needs line, landmark and
-   pincode), then moves `opened → collecting → awaiting_confirmation → writing → closed`.
+   6-digit pincode that `/v1/pincodes` says is serviceable; address needs a house number,
+   a landmark and a pincode), then moves `opened → collecting → awaiting_confirmation → writing → closed`.
 7. **Read-back.** Every outcome is read back and needs a plain yes before a write. A Sunday or
    out-of-range day gets the nearest valid day offered instead, and still needs the yes.
 8. **Templates and guard.** Every customer-facing sentence comes from `templates.py` (four languages).
@@ -88,8 +93,9 @@ Three messages in a row that nobody understands also go to the desk.
 - One client and one limiter per API key (`get_client(api_key)`); the eval hooks bring their own key.
 - Limiter: at most 25 requests in any rolling 60 seconds. The sandbox allows 30 per fixed minute and
   counts failed requests too, so a rolling 25 can never cross it.
-- 5xx, timeouts and connection errors: up to 5 tries, exponential backoff with jitter.
-- 429: wait for `Retry-After` (the limiter blocks every caller on that key), then try again.
+- 5xx, timeouts and connection errors: up to 5 tries, exponential backoff with jitter. One operation, with all
+  its waiting, ends after 75 seconds.
+- 429: wait for `Retry-After`, at most a minute (the limiter blocks every caller on that key), then try again.
 - Other 4xx: never retried; raised with the TMS error code so the state machine can react
   (`BAD_DATE`, `NOT_SERVICEABLE`, `OPTED_OUT` ...).
 - `iter_ndr` follows `next_page` until it is null.
@@ -106,6 +112,8 @@ The TMS can apply a write and lose the response. `writeback.execute_write`:
 3. POSTs with `Idempotency-Key`; every retry reuses the same key.
 4. If all tries fail, reads the shipment and compares it with what was wanted. Applied means `done`.
 5. A `done` row is never sent again. Each try adds a masked `timeline_events` row.
+6. If the server restarts in the middle of a write, a job reads the shipment five minutes later. If the change is
+   there, the chat is finished as usual; if not, the desk takes it. The job never sends a second write.
 
 A failed write never tells the customer it worked: the chat goes to the desk with a "we will follow
 up" message. A closed conversation never writes again; a later message from the customer goes to the desk.
@@ -118,8 +126,9 @@ up" message. A closed conversation never writes again; a later message from the 
   the console shows phone numbers as `******1521`.
 - **No promises.** The guard blocks refund, discount, cashback, free delivery, coupon, offer and
   compensation wording in all four languages. It also applies to messages typed by desk staff.
-- **Opt-out.** STOP in any case, with spaces or punctuation around it. Honoured locally even if the
-  TMS call fails; reminders, hand-overs and ops messages all skip opted-out customers.
+- **Opt-out.** STOP in any case, with spaces or punctuation around it. Saved locally before the TMS
+  is called, so an error or a restart cannot lose it. A job repeats an opt-out that did not reach the TMS.
+  Reminders, hand-overs and ops messages all skip opted-out customers.
 - **Prompt injection.** The customer's text is data: the LLM can only fill six validated fields.
 
 ## Eval hooks
@@ -151,7 +160,7 @@ cp .env.example .env            # fill in TMS_API_KEY; GOOGLE_API_KEY is optiona
 cd backend
 python -m venv .venv
 source .venv/bin/activate       # Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install -c constraints.txt -e ".[dev]"     # the exact versions we tested
 alembic upgrade head
 uvicorn app.main:app --port 8000
 
@@ -174,6 +183,8 @@ Starting the backend starts the poller, which opens a conversation for every ope
 | `REMINDER_AFTER_MINUTES`, `HANDOFF_AFTER_MINUTES` | silence before the one reminder (30) and the hand-over (60) |
 | `POLL_INTERVAL_SECONDS` | time between sweeps of open NDRs (300) |
 | `OPS_CONTACT` | shown to the customer on a polite close |
+| `WEBHOOK_SECRET` | optional; when set, the webhook must be called with `?token=<secret>` |
+| `VITE_API_BASE` (frontend) | the API address, fixed when the site is built. A production build fails unless it is a public `https://` address |
 | `FRONTEND_ORIGIN` | allowed CORS origin (empty allows only localhost), and the base of the chat link in invites (empty means `http://localhost:5173`) |
 | `CHANNEL_COST_PER_CONVERSATION_INR`, `LLM_COST_PER_CALL_INR` | inputs to "cost per rescued shipment" |
 
@@ -181,8 +192,9 @@ Starting the backend starts the poller, which opens a conversation for every ope
 
 ```bash
 cd backend
-pytest                                             # 2,216 tests
+pytest                                             # 2,337 tests
 PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
+PYTHONIOENCODING=utf-8 python ../eval/run_regression.py --out ../eval-results
 # PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
 ```
 
@@ -199,20 +211,39 @@ PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
 `tests/test_rules.py` adds our own adversarial phrases (negations, complaints, place names that
 contain day or slot words, prompt injection).
 
+The second harness, `eval/run_regression.py`, is our own and stricter: 265 conversations in four languages plus
+29 failure scenarios (TMS errors, lost answers, a STOP during an outage, two messages at once). It goes through
+the HTTP eval hooks and the real TMS client, and judges a case by what the TMS applied, not by the reply.
+
+<!-- evaluation results: updated after each full run -->
+
+Both harnesses refuse a database that is not on this machine and keep the LLM off, unless told otherwise.
+GitHub Actions runs the backend tests, the migration on an empty database, this evaluation and the frontend
+build on every push.
+
 ## Deployment
 
 [render.yaml](render.yaml) is a Render blueprint with two services, both on the free plan:
 
-- `dellivery-ndr-api`: `pip install -e .`, then `alembic upgrade head && uvicorn ...`; health check
+- `dellivery-ndr-api`: `pip install -c constraints.txt -e .`, then `alembic upgrade head && uvicorn ...`; health check
   on `/health`. Set `DATABASE_URL` (Neon), `TMS_API_KEY`, `GOOGLE_API_KEY` and `FRONTEND_ORIGIN` in
   the dashboard; `EVAL_HOOKS_ENABLED=true` comes from the blueprint (set it by hand if the service was
   created without the blueprint, otherwise the graders' hooks return 404). Region Ohio, next to the Neon database.
 - `dellivery-ndr-console`: static build of `frontend/`, with `VITE_API_BASE` set to the API URL and
   a rewrite to `index.html` so chat links open directly.
 
-A free Render service sleeps when idle, and the scheduler sleeps with it, so an uptime pinger calls
-`/health`. After the first deploy, register the webhook:
-`POST /v1/webhooks {"url": "https://<api>/api/webhook/ndr"}`.
+Each service needs the other's address, so the order is:
+
+1. Create both services from the blueprint. The console build fails until `VITE_API_BASE` is known; that is expected.
+2. Copy the API address into `VITE_API_BASE` on the console service and deploy it again.
+3. Copy the console address into `FRONTEND_ORIGIN` on the API service.
+4. Read the first log lines of the API: a `configuration:` warning names anything missing.
+5. Open `https://<api>/health`, then the console, then play one conversation.
+
+A free Render service sleeps when idle, and the scheduler sleeps with it, so something must call `/health` every
+10 minutes: an uptime service, or `.github/workflows/keep-awake.yml` with the repository variable `HEALTH_URL`.
+After the first deploy, register the webhook:
+`POST /v1/webhooks {"url": "https://<api>/api/webhook/ndr?token=<WEBHOOK_SECRET>"}`.
 
 ## Trade-offs
 
@@ -240,8 +271,8 @@ A free Render service sleeps when idle, and the scheduler sleeps with it, so an 
   limit starts again after a restart.
 - The chat link is not sent automatically. "Invite customer" on the console prepares the message in the
   customer's language, and a person sends it. Automatic sending needs an SMS or WhatsApp business account.
-- The webhook has no authentication. It takes only the AWB from the request and reads the event from
-  the TMS. The real `ndr.created` payload has not been captured yet, so several shapes are accepted.
+- The TMS signs nothing, so the webhook is protected only by a secret in its address and a limit of 10 lookups a
+  minute. It takes only the AWB from the request and reads the event from the TMS. The real `ndr.created` payload has not been captured yet, so several shapes are accepted.
 - One conversation per AWB is guaranteed only within one process (no unique index).
 - A bare locality name with no address word ("flat", "road", "nagar" ...) could still reach the LLM.
 - A name written in a different script from the one stored (the TMS has "Ravi Kumar", the customer
@@ -254,7 +285,10 @@ A free Render service sleeps when idle, and the scheduler sleeps with it, so an 
   single bare "STOP": the TMS language hint is never Hinglish and the message itself carries no signal.
 - "Rescued" means an outcome was booked. Whether the re-attempt was delivered is not visible in the sandbox.
 - Today's slots are not checked against the clock: "today morning" asked at 6 pm is accepted, as the TMS does.
-- The desk can chat during a takeover but cannot write to the TMS from the console.
+- The desk can chat and record how a chat ended, but cannot write to the TMS from the console: the change is
+  made in the TMS first.
+- "Contacted" means the customer wrote, or the desk prepared an invite. "Chat opened within 30 minutes" is measured
+  from the failed attempt; it does not prove that the customer saw the chat.
 - Still unknown about the TMS: the error for a Sunday re-attempt, how long an idempotency key is
   remembered, and what a lost response looks like on the wire.
 - The Hindi and Tamil templates have not been read by a native speaker.
