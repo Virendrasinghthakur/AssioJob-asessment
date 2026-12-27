@@ -188,6 +188,7 @@ async def test_shutdown_stops_the_jobs_and_closes_the_connections(monkeypatch):
     monkeypatch.setattr(db, "SessionLocal", object())      # "a database is configured"; never used here
     monkeypatch.setattr(db, "engine", None)
     monkeypatch.setattr(jobs, "FIRST_POLL_DELAY_SECONDS", 0)
+    monkeypatch.setattr(jobs, "_last_api_request", jobs.utcnow())     # in use, so the jobs run
     seen = []
 
     async def slow_poll(session_factory):

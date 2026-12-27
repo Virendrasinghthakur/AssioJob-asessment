@@ -459,3 +459,25 @@ async def test_scheduler_registers_the_jobs_and_survives_a_failing_job(monkeypat
         raise RuntimeError("boom")
 
     await jobs._run_safely(broken_job)                     # logged, not raised
+
+
+def test_jobs_rest_between_rounds_when_nobody_uses_the_service(monkeypatch):
+    # Keeps the free database asleep most of the time.
+    monkeypatch.setattr(jobs, "_last_api_request", None)
+    hour = utcnow().replace(minute=0, second=0, microsecond=0)
+    due = [minute for minute in range(60) if jobs.jobs_are_due(hour + timedelta(minutes=minute))]
+    assert due == [0, 1, 2, 3, 4, 30, 31, 32, 33, 34]
+    # A request switches the normal rhythm back on for 90 minutes.
+    monkeypatch.setattr(jobs, "_last_api_request", hour)
+    assert jobs.jobs_are_due(hour + timedelta(minutes=89))
+    assert not jobs.jobs_are_due(hour + timedelta(minutes=100))
+
+
+async def test_an_api_request_wakes_the_jobs_but_a_health_check_does_not(monkeypatch):
+    from app.main import app
+    monkeypatch.setattr(jobs, "_last_api_request", None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await client.get("/health")
+        assert jobs._last_api_request is None
+        await client.get("/api/no-such-route")
+        assert jobs._last_api_request is not None

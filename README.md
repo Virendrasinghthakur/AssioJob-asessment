@@ -11,7 +11,9 @@ Built solo for India AI Open, Round 2 (Forward Deployed Engineer build).
 it. Use it with sandbox data only (see [Known gaps](#known-gaps)).
 
 - Live console: https://assio-job-asessment.vercel.app
+- API: the same address with `/api/...` (Vercel forwards it), or https://dellivery-ndr-api-rs7f.onrender.com directly
 - API health: https://dellivery-ndr-api-rs7f.onrender.com/health (a sleeping free server can need a minute to answer)
+- Design: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Repository: https://github.com/Virendrasinghthakur/AssioJob-asessment
 - Discovery note: [docs/discovery.md](docs/discovery.md)
 - What the TMS sandbox really does: [docs/tms-notes.md](docs/tms-notes.md)
@@ -193,7 +195,7 @@ Starting the backend starts the poller, which opens a conversation for every ope
 
 ```bash
 cd backend
-pytest                                             # 2,379 tests
+pytest                                             # 2,381 tests
 PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
 PYTHONIOENCODING=utf-8 python ../eval/run_regression.py --out ../eval-results
 # PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
@@ -264,6 +266,7 @@ After the first deploy, register the webhook:
 | Confirm before every write | The courier is penalised for a wrong or double booking | One extra turn per conversation |
 | Web chat from a link, not WhatsApp | No third-party account; nothing to install | A person must send the link, and the customer must open it |
 | Poller is the source of truth, webhook a speed-up | The TMS team said the webhook drops events | Up to one poll interval of delay if an event is dropped |
+| Jobs rest when nobody has used the service for 90 minutes | The free database plan covers about 400 hours a month | Then a new NDR or a reminder can wait up to 30 minutes |
 | Scheduler inside the web process | One free service to run | Jobs stop if the service sleeps; single instance only |
 | Direct Gemini call instead of an agent framework | One readable function with a JSON schema | No tool use, which we do not need |
 | Rolling-window limiter at 25/min | Cannot exceed the TMS's fixed window of 30 | Listing 2,000 NDRs is 40 calls, about 2 minutes |

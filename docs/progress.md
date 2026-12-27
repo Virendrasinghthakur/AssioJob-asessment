@@ -19,7 +19,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Test suite: 2,379 tests, all passed on Sun 27 Dec against a local Postgres (about two and a half minutes). Samples: 300/300.
+Test suite: 2,381 tests, all passed on Sun 27 Dec against a local Postgres (about two and a half minutes). Samples: 300/300.
 Our own evaluation (`eval/run_regression.py`): 294/294, after fixing the 33 parser misreads it found.
 
 ## Done on 25 and 26 Dec

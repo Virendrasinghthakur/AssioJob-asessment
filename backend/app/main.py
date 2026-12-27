@@ -83,6 +83,8 @@ class CatchServerErrors:
             await self.app(scope, receive, send)
             return
 
+        if scope["path"].startswith("/api/"):   # not /health: the uptime pinger is not a user
+            jobs.note_api_request()
         response_started = False
 
         async def send_and_remember(message):

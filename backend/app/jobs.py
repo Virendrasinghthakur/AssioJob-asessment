@@ -482,6 +482,35 @@ def _opt_out_is_due(write, said_stop_at: datetime, now: datetime) -> bool:
 _scheduler: AsyncIOScheduler | None = None
 
 
+# The free database plan pays for about 400 hours a month, and it only sleeps
+# after 5 minutes without a query. Jobs that run every minute would keep it awake
+# all month (744 hours) and it would be switched off half-way. So when nobody has
+# used the API for a while, the jobs run only in the first 5 minutes of each half hour.
+BUSY_AFTER_REQUEST = timedelta(minutes=90)      # covers the reminder (30) and the hand-over (60)
+QUIET_ROUND_EVERY_MINUTES = 30
+QUIET_ROUND_LENGTH_MINUTES = 5                  # one poll interval, so each round polls once
+
+_last_api_request: datetime | None = None
+
+
+def note_api_request() -> None:
+    """Called for every /api/ request (see main.py)."""
+    global _last_api_request
+    _last_api_request = utcnow()
+
+
+def jobs_are_due(now: datetime) -> bool:
+    """False while the service is unused and we are between two quiet rounds."""
+    if _last_api_request is not None and now - _last_api_request < BUSY_AFTER_REQUEST:
+        return True
+    return now.minute % QUIET_ROUND_EVERY_MINUTES < QUIET_ROUND_LENGTH_MINUTES
+
+
+async def _run_if_due(job) -> None:
+    if jobs_are_due(utcnow()):
+        await _run_safely(job)
+
+
 async def _run_safely(job) -> None:
     """Run one job with the real database. A job that fails is logged and runs
     again at its next time; an exception must never reach the scheduler."""
@@ -509,15 +538,15 @@ def start_scheduler() -> None:
     # next interval.
     common = {"max_instances": 1, "coalesce": True, "misfire_grace_time": None}
     first_poll = datetime.now(timezone.utc) + timedelta(seconds=FIRST_POLL_DELAY_SECONDS)
-    scheduler.add_job(_run_safely, "interval", args=[poll_ndr], id="poll_ndr",
+    scheduler.add_job(_run_if_due, "interval", args=[poll_ndr], id="poll_ndr",
                       seconds=config.POLL_INTERVAL_SECONDS, next_run_time=first_poll, **common)
-    scheduler.add_job(_run_safely, "interval", args=[send_reminders], id="send_reminders",
+    scheduler.add_job(_run_if_due, "interval", args=[send_reminders], id="send_reminders",
                       minutes=1, **common)
-    scheduler.add_job(_run_safely, "interval", args=[hand_over_silent], id="hand_over_silent",
+    scheduler.add_job(_run_if_due, "interval", args=[hand_over_silent], id="hand_over_silent",
                       minutes=1, **common)
-    scheduler.add_job(_run_safely, "interval", args=[hand_over_interrupted_writes],
+    scheduler.add_job(_run_if_due, "interval", args=[hand_over_interrupted_writes],
                       id="hand_over_interrupted_writes", minutes=1, **common)
-    scheduler.add_job(_run_safely, "interval", args=[retry_opt_outs], id="retry_opt_outs",
+    scheduler.add_job(_run_if_due, "interval", args=[retry_opt_outs], id="retry_opt_outs",
                       minutes=OPT_OUT_RETRY_AFTER_MINUTES, **common)
     scheduler.start()
     _scheduler = scheduler
