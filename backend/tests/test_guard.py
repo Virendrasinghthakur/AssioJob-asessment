@@ -152,3 +152,63 @@ def test_check_outgoing_raises_on_a_promise():
 
 def test_empty_text_is_clean():
     assert guard.violates("") is False
+
+
+# ---- promises a review found the guard used to let through ---------------------
+
+MISSED_BEFORE = [
+    # English and Hinglish
+    "Rs 100 off", "₹50 off", "10% less", "10% kam", "50 rupaye kam kar denge",
+    "price kam kar denge", "half price", "free-delivery", "delivery charge free",
+    "no delivery charge", "delivery charges waived", "we will waive the fee",
+    "complimentary delivery", "at no extra cost", "we will return your money",
+    "money will be returned", "paise return kar denge", "amount wapas mil jayega",
+    "rupaye wapas", "paise waapis", "full amount back", "concession de denge",
+    "rebate", "this offer is valid", "offer", "100% paise wapas", "muft delivery",
+    # Hindi
+    "निःशुल्क डिलीवरी", "धन वापसी", "पैसों की वापसी", "रकम लौटा देंगे", "डिसकाउंट",
+    "डिस्काउन्ट", "केशबैक", "ओफर", "वाउचर", "हर्जाना", "दाम कम कर देंगे", "छुट",
+    # Tamil
+    "ரீஃபண்டு", "பணம் வாபஸ்", "தொகை திரும்ப", "காஷ்பேக்", "டிஸ்கவுன்ட்",
+    "ஃப்ரீ டெலிவரி", "ப்ரீ டெலிவரி", "கழிவு", "வவுச்சர்", "விலை குறைப்பு",
+]
+
+
+@pytest.mark.parametrize("text", MISSED_BEFORE)
+def test_more_spellings_of_a_promise_are_caught(text):
+    assert guard.violates(text) is True
+
+
+def test_full_width_letters_are_read_as_plain_letters():
+    assert guard.violates("ｒｅｆｕｎｄ")
+    assert guard.violates("ｆｒｅｅ　ｄｅｌｉｖｅｒｙ")      # with a full-width space
+
+
+# Ordinary things a person on the desk types. None of them promises money,
+# although several contain half of a blocked phrase ("kam", "free", "wapas",
+# "amount", "return").
+DESK_MESSAGES = [
+    "Our delivery partner will come tomorrow evening",
+    "Please keep the cash ready",
+    "office time ke baad aayenge",
+    "main office me kam kar raha hu",               # "kam" = work
+    "Is baar delivery kam time me hogi",            # "kam" = less (time)
+    "Your parcel will return to the seller",
+    "Are you free tomorrow evening?",
+    "kal aap free hain kya?",
+    "payment link wapas bhej raha hu",
+    "Rs 1299 cash ready rakhiye",
+    "You can pay the full amount online",
+    "Agar paise nahi hain to parcel wapas chala jayega",
+    "Sorry for the delay, maaf kijiye",
+    "कल छुट्टी है, परसों आएँगे",                      # छुट्टी = holiday, not छुट
+    "धन्यवाद, पार्सल वापस भेज देंगे",                  # धन्यवाद starts with धन
+    "कृपया पैसे तैयार रखें",
+    "பணம் தயாராக வைத்திருங்கள்",
+    "ப்ரீபெய்ட் ஆக மாற்றலாம்",                       # prepaid, not "free"
+]
+
+
+@pytest.mark.parametrize("text", DESK_MESSAGES)
+def test_ordinary_desk_messages_pass(text):
+    assert guard.violates(text) is False

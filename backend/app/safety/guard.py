@@ -1,10 +1,14 @@
 """Last check before a message leaves: the agent must never promise money.
 
 The client was billed by a brand after someone on the desk promised 10% off,
-so no outgoing message may mention a refund, a discount, cashback, free
-delivery, money back, a coupon, an offer or compensation, in any of the four
-languages. Declining such a request is done with wording that avoids these
-words altogether (see the `no_promise` template).
+so no outgoing message may mention a refund, a discount, a lower price, a
+waived charge, cashback, free delivery, money back, a coupon, an offer or
+compensation, in any of the four languages. The guard looks at vocabulary
+only; it does not try to tell "we will give a discount" from "we cannot give
+a discount". Declining such a request is therefore done with wording that
+avoids these words altogether (see the `no_promise` template). The templates
+are fixed text, so in practice the guard protects what a person on the desk
+types in the console.
 
 "Return" is NOT blocked. Returning the parcel to the seller is a real option,
 so "return", "wapas", "वापस" and "திருப்பி" are fine on their own. Only
@@ -21,66 +25,133 @@ class PromiseViolation(Exception):
     """Raised when an outgoing message contains promise vocabulary."""
 
 
-# Roman-script patterns (English and Hinglish). \b keeps "offer" from matching
+# Words for "money" and for "back", per script. They are joined into the
+# "money ... back" patterns below, so a new spelling is added in one place.
+_MONEY_ROMAN = r"(?:money|amount|paise|paisa|paisay|pese|rupees?|rupaye|rupay|rupaiye|rs|rakam|raqam)"
+# wapas, vapas, waapas, waapis, wapis, vapis, wapsi, vaapsi ...
+_WAPAS_ROMAN = r"[wv]aa?p(?:[ai]s|si)\w*"
+_BACK_ROMAN = rf"(?:back|return\w*|lauta\w*|{_WAPAS_ROMAN})"
+# The thing whose price is lowered: "price kam kar denge", "half price".
+_PRICE_ROMAN = r"(?:price|prices|rate|rates|daam|dam|keemat|kimat|amount|bill|charges?|fees?)"
+_RUPEES_ROMAN = r"(?:rs\.?|inr|₹|rupees?|rupaye|rupay|rupaiye)"
+
+# Roman-script patterns (English and Hinglish). \b keeps a word from matching
 # inside another word, and \s* / [\s-]* allow "cash back" and "cash-back".
 _ROMAN_PATTERNS = (
+    # --- refund and money back
     r"\brefund\w*",                       # refund, refunds, refunded, refundable
     r"\breimburs\w*",
-    r"\bdiscount\w*",
     r"\bcash[\s-]*back\b",
-    r"\bmoney[\s-]*back\b",
-    r"\bfree\s+(?:home\s+)?(?:delivery|shipping)\b",
+    # "money back", "money will be returned", "paise return kar denge",
+    # "amount wapas mil jayega": a money word, at most two words, a back word.
+    rf"\b{_MONEY_ROMAN}\s+(?:\w+\s+){{0,2}}{_BACK_ROMAN}\b",
+    rf"\b{_MONEY_ROMAN}-back\b",          # "money-back guarantee"
+    # "we will return your money", "give back the full amount".
+    r"\b(?:return\w*|give\s+back|pay\s+back)\s+(?:(?:your|the|full|entire|whole|all)\s+){0,3}"
+    rf"{_MONEY_ROMAN}\b",
+
+    # --- discount
+    r"\bdiscount\w*",
+    r"\bconcession\w*",
+    r"\brebates?\b",
+    r"\d\s*(?:%|percent|per\s+cent)\s*(?:off|less|kam)\b",       # "10% off", "10% kam"
+    rf"{_RUPEES_ROMAN}\s*\d[\d,]*\s*(?:/-\s*)?(?:off|less|kam)\b",  # "Rs 100 off", "₹50 off"
+    rf"\d\s*{_RUPEES_ROMAN}\s*(?:off|less|kam)\b",               # "50 rupaye kam"
+    # "kam" also means "work" ("office me kam kar raha hu"), so it only counts
+    # after a number (above) or right after a price word: "price kam kar denge".
+    rf"\b{_PRICE_ROMAN}\s+(?:kam|less)\b",
+    rf"\b(?:reduc\w+|lower\w*)\s+(?:the\s+|your\s+)?{_PRICE_ROMAN}\b",   # "reduce the price"
+    rf"\b(?:half|aadh[ae])\s+{_PRICE_ROMAN}\b",                  # "half price", "aadhe daam"
+    r"\bchh?(?:oo|u)t\b",                 # chhoot / chhut = discount (not "chhutti", holiday)
+    r"\briyaa?yat\b",                     # concession
+
+    # --- free delivery, no charge
+    r"\bfree[\s-]+(?:home[\s-]+)?(?:delivery|shipping)\b",       # "free delivery", "free-delivery"
     r"\bfree\s+of\s+(?:cost|charge)\b",
-    r"\b(?:delivery|shipping)\s+(?:is\s+|will\s+be\s+)?free\b",
+    # "delivery is free", "delivery charge free", "shipping will be free"
+    r"\b(?:delivery|shipping)\s+(?:charges?\s+|fees?\s+)?(?:is\s+|are\s+|will\s+be\s+)?free\b",
     r"\bfree\s+(?:mein|me|main)\b",       # Hinglish "free mein" = for free
-    r"\bmuft\b",                          # Hinglish "free"
+    r"\bmuf[a]?t\b",                      # Hinglish "muft" / "mufat" = free
+    r"\bnih?shulk\b",                     # Hinglish "nishulk" = without charge
+    # "no delivery charge", "at no extra cost", "no charges"
+    r"\bno\s+(?:extra\s+|additional\s+)?(?:delivery\s+|shipping\s+)?(?:charges?|fees?|cost)\b",
+    r"\bbina\s+(?:kisi\s+)?(?:charges?|shulk)\b",                # "bina kisi charge ke"
+    r"\bwaiv\w*",                         # waive, waived, waiver
+    r"\b(?:charges?|fees?)\s+maaf\b",     # "charge maaf kar denge" (plain "maaf kijiye" is fine)
+    r"\bcomplimentary\b",
+
+    # --- coupons, offers, compensation
     r"\bcoupons?\b",
     r"\bvouchers?\b",
     r"\bpromo\s*codes?\b",
-    r"\d\s*(?:%|percent)\s*off\b",        # "10% off"
+    r"\boffers?\b",                       # the noun or "we offer"; "offered" is not matched
     r"\bcompensat\w*",                    # compensate, compensation
-    # "offer" only when it is a promise, not every use of the verb:
-    r"\boffers\b",
-    r"\b(?:special|best|great|new|festive|exclusive|limited)\s+offer\b",
-    r"\b(?:we|i|can|will|to)\s+offer\b",
-    r"\boffer\s+(?:hai|milega|code|price)\b",
-    # Hinglish
-    r"\bpais[ae]\s+(?:wapas|vapas|waapas|vaapas|wapis|vapis|lauta)",  # money back
-    r"\bchh?(?:oo|u)t\b",                 # chhoot / chhut = discount
-    r"\briyaa?yat\b",                     # concession
-    r"\bmuaa?v[zj]a\b",                   # compensation
+    r"\bmuaa?v[zj]a\b",                   # Hinglish: compensation
+    r"\bharja+na\b",                      # Hinglish: damages
 )
 
 # Hindi patterns. \b does not work reliably with Devanagari vowel signs, so
 # these are plain "contains" checks. The nukta dot is removed before matching
 # (see _normalise), so "रिफ़ंड" and "रिफंड" are the same here.
+# English loan words are spelt many ways, so the nasal sound may be written
+# as "ं", "न्" or "ण्", and the vowels are given as small sets.
+_MONEY_HINDI = r"(?:पैस\S*|रकम|राशि|रुप\S*|अमाउंट)"      # पैसा, पैसे, पैसों, रुपये, रुपए ...
 _HINDI_PATTERNS = (
+    # --- refund and money back
     r"र[िी]फ(?:ं|ण्|न्)ड",                  # refund
-    r"छूट",                               # discount
+    # "पैसे वापस", "पैसों की वापसी", "रकम लौटा देंगे"
+    rf"{_MONEY_HINDI}\s*(?:(?:की|का|के|पूरे|पूरी)\s+)?(?:वापस|वापिस|लौटा)",
+    r"धन\s*वापसी",                        # "धन" alone would also match "धन्यवाद" (thank you)
+    r"क[ैे]श\s*ब[ैे]क",                     # cashback: कैशबैक, केशबैक
+
+    # --- discount
+    r"छ[ूु]ट(?!्)",                         # छूट / छुट = discount, but not "छुट्टी" (holiday)
     r"रियायत",                            # concession
-    r"डिस्काउंट",
-    r"कैश\s*बैक",
-    r"पैस[ेा]\s*(?:वापस|वापिस|लौटा)",       # money back
-    r"रकम\s*वापस",
-    r"धनवापसी",
+    r"डिस्?काउ(?:ं|ण्|न्)ट",                 # discount: डिस्काउंट, डिसकाउंट, डिस्काउन्ट
+    r"(?:दाम|कीमत|रेट|प्राइस)\s+कम",        # "दाम कम कर देंगे" = will lower the price
+    r"\d\s*(?:%|प्रतिशत|फीसदी)\s*(?:कम|ऑफ)",  # "10% कम"
+
+    # --- free
     r"मुफ्त",                             # free
     r"फ्री",
+    r"नि[ः:]?\s*शुल्क",                    # निःशुल्क = without charge
+
+    # --- coupons, offers, compensation
     r"कूपन",
-    r"[ऑआ]फर",                            # offer
+    r"वाउचर",
+    r"[ऑआओ]फर",                           # offer: ऑफर, आफर, ओफर
     r"मुआवज",                             # compensation
+    r"हर्?जान",                            # हर्जाना = damages
 )
 
-# Tamil patterns, also plain "contains" checks.
+# Tamil patterns, also plain "contains" checks. Loan words may end in "்" or
+# "ு" ("ரீஃபண்ட்" / "ரீஃபண்டு"), so the last sign is left out of the pattern.
+_MONEY_TAMIL = r"(?:பண(?:ம்|த்தை|த்தைத்)|தொகை(?:யை|யைத்)?|காசு|காசை)"
 _TAMIL_PATTERNS = (
+    # --- refund and money back
+    r"ர[ீி]ஃ?ப(?:ண்|ன்)ட",                  # refund, in its common spellings
+    rf"{_MONEY_TAMIL}\s*(?:திரு(?:ம்ப|ப்பி)|வாபஸ்)",     # "பணம் திரும்ப", "பணம் வாபஸ்"
+    r"க[ேோா]ஷ்\s*ப[ேெ]க்",                  # cashback: கேஷ்பேக், காஷ்பேக்
+
+    # --- discount
     r"தள்ளுபடி",                           # discount
-    r"ர[ீி]ஃ?பண்ட்",                        # refund, in its common spellings
-    r"பண(?:ம்|த்தை|த்தைத்)\s*திரு(?:ம்ப|ப்பி)",  # money back
-    r"இலவச",                              # free
-    r"கேஷ்\s*பேக்",
-    r"டிஸ்கவுண்ட்",
+    r"கழிவு",                             # discount (trade word)
+    r"டிஸ்கவு(?:ண்|ன்)ட",                   # discount as a loan word
+    r"விலை(?:யை|யைக்)?\s*குறை",            # "விலை குறைப்பு" = price reduction
     r"சலுகை",                             # concession / offer
+
+    # --- free
+    r"இலவச",                              # free
+    # "ஃப்ரீ டெலிவரி" / "ப்ரீ டெலிவரி". Only next to "delivery": on its own
+    # "ப்ரீ" is also the start of "ப்ரீபெய்ட்" (prepaid).
+    r"ஃ?ப்ரீ\s*டெலிவரி",
+    r"டெலிவரி\s*ஃ?ப்ரீ",
+    r"கட்டண(?:மில்லா|மின்றி|ம்\s*இல்லா)",    # without charge
+
+    # --- coupons, offers, compensation
     r"ஆஃ?பர்",                             # offer
     r"கூப்பன்",
+    r"வவுச்சர்",
     r"இழப்பீடு",                           # compensation
 )
 
@@ -93,10 +164,14 @@ _INVISIBLE = ("\u200b", "\u200c", "\u200d")   # zero-width characters
 def _normalise(text: str) -> str:
     """Make different spellings of the same word look the same.
 
-    Lower case, one Unicode form, no nukta dot, no invisible characters, and
-    single spaces. Without this, "Refund", "रिफ़ंड" and "रिफंड" would each
+    Lower case, one Unicode form, plain letters for look-alike ones, no nukta
+    dot, no invisible characters, and single spaces. Without this, "Refund", "रिफ़ंड" and "रिफंड" would each
     need their own pattern.
     """
+    # NFKC turns look-alike characters into the plain ones, for example the
+    # full-width letters in "ｒｅｆｕｎｄ" into "refund".
+    text = unicodedata.normalize("NFKC", text)
+    # NFD splits a letter from its nukta dot, so the dot can be removed.
     text = unicodedata.normalize("NFD", text)
     text = text.replace(_NUKTA, "")
     text = unicodedata.normalize("NFC", text)
@@ -107,8 +182,9 @@ def _normalise(text: str) -> str:
 
 
 def violates(text: str) -> bool:
-    """True if `text` mentions a refund, discount, cashback, free delivery,
-    money back, coupon, offer or compensation in any of the four languages."""
+    """True if `text` mentions a refund, discount, lower price, waived charge,
+    cashback, free delivery, money back, coupon, offer or compensation in any
+    of the four languages."""
     return _BLOCKED.search(_normalise(text)) is not None
 
 

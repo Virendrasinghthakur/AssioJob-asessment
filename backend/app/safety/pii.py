@@ -8,6 +8,10 @@ back, unmask() puts the real values in again.
 
 We would rather mask too much than too little: any long number is hidden, even
 if it turns out to be a mistyped pincode and not personal at all.
+
+Masking cannot find a name it has never seen. still_looks_personal() is the
+second line of defence: it tells the LLM module when masked text should not be
+sent at all.
 """
 import re
 
@@ -16,15 +20,19 @@ import re
 # Indian mobile numbers start with 6, 7, 8 or 9 (in any of the three scripts).
 _FIRST_MOBILE_DIGIT = "[6-9६-९௬-௯]"
 
-# A mobile number: optional +91 / 91 / 0 in front, then 10 digits which may be
-# split by single spaces or dashes ("98765 43210", "98765-43210").
+# A mobile number: optional +91 / 0091 / 91 / 0 in front, then 10 digits which
+# may be split by single spaces, dashes or dots ("98765 43210", "987.654.3210").
 _PHONE = re.compile(
     r"(?<!\d)"                          # not in the middle of a longer number
-    r"(?:\+?91[ -]?|0)?"                # optional country code or leading 0
+    r"(?:(?:\+|00)?91[ .-]?|0)?"        # optional country code or leading 0
     + _FIRST_MOBILE_DIGIT +
-    r"(?:[ -]?\d){9}"                   # nine more digits
+    r"(?:[ .-]?\d){9}"                  # nine more digits
     r"(?!\d)"
 )
+# Three groups of four digits, which is how an Aadhaar number is written
+# ("1234 5678 9012"). Taken before the phone pattern, which could otherwise
+# hide ten of the twelve digits and leave two behind.
+_FOUR_FOUR_FOUR = re.compile(r"(?<!\d)\d{4}[ .-]\d{4}[ .-]\d{4}(?!\d)")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _SIX_DIGITS = re.compile(r"(?<!\d)\d{6}(?!\d)")       # a pincode
 _LONG_NUMBER = re.compile(r"(?<!\d)\d{5,}(?!\d)")     # any other number of 5+ digits
@@ -36,6 +44,27 @@ _PLACEHOLDER = re.compile(r"(\[[A-Z]+(?:_\d+)?\])")
 # Characters that count as "part of a word" in our four languages. Used so a
 # known name like "रवि" is not masked inside the longer word "रविवार" (Sunday).
 _WORD_CHARS = r"\w\u0900-\u097F\u0B80-\u0BFF"
+
+# The same idea for names, but "_" is left out: in "ravi_kumar" the underscore
+# joins two name words, it does not make one longer word.
+_NAME_CHARS = r"A-Za-z0-9\u0900-\u097F\u0B80-\u0BFF"
+
+# A title in front of a name: "Mrs Sharma", "Shri Verma", "श्री वर्मा",
+# "திரு முருகன்". The title and the word after it are hidden together as one
+# [NAME]. The longer title comes first so that "திருமதி" is tried before
+# "திரு". "Miss" is left out: "miss call de dena" is far more common.
+_TITLES = (
+    "mr", "mrs", "ms", "dr", "shri", "shree", "sri", "smt", "shrimati",
+    "श्रीमती", "श्री", "डॉ", "डॉक्टर",
+    "திருமதி", "திரு",
+)
+_TITLE_AND_NAME = re.compile(
+    rf"(?<![{_NAME_CHARS}])"
+    r"(?:" + "|".join(_TITLES) + r")"
+    r"\.?\s+"                           # "Mr Rao" or "Mr. Rao"
+    rf"[{_NAME_CHARS}]+",                # the name: one word
+    re.IGNORECASE,
+)
 
 # Which placeholder each known value gets.
 _LABELS = {
@@ -121,6 +150,20 @@ def _whole_value_pattern(value: str) -> re.Pattern:
     )
 
 
+def _name_pattern(name: str) -> re.Pattern:
+    """A pattern for a known name that ignores case and how its words are joined.
+
+    "Ravi Kumar" is also found as "RAVI KUMAR", "ravikumar", "ravi_kumar" and
+    "Ravi.Kumar". As with other known values it is not matched inside a longer
+    word, so the name "Ravi" leaves "Ravindra" alone.
+    """
+    words = [re.escape(word) for word in name.split()]
+    return re.compile(
+        rf"(?<![{_NAME_CHARS}])" + r"[\s._-]*".join(words) + rf"(?![{_NAME_CHARS}])",
+        re.IGNORECASE,
+    )
+
+
 def mask_text(text: str, known: dict | None = None) -> tuple[str, dict]:
     """Replace personal details in `text` with placeholders.
 
@@ -132,18 +175,111 @@ def mask_text(text: str, known: dict | None = None) -> tuple[str, dict]:
 
     # 1. The values we know from the TMS.
     for label, value in _known_values(known):
-        text = masker.replace(_whole_value_pattern(value), label, text)
+        if label == "NAME":
+            pattern = _name_pattern(value)
+        else:
+            pattern = _whole_value_pattern(value)
+        text = masker.replace(pattern, label, text)
 
     # 2. Anything that looks personal, even if we did not know it beforehand.
     #    Order matters: a phone number must be taken before its digits could
     #    be mistaken for a pincode.
+    text = masker.replace(_TITLE_AND_NAME, "NAME", text)
     text = masker.replace(_EMAIL, "EMAIL", text)
+    text = masker.replace(_FOUR_FOUR_FOUR, "NUMBER", text)
     text = masker.replace(_PHONE, "PHONE", text)
     text = masker.replace(_SIX_DIGITS, "PINCODE", text)
     # Mistyped pincodes (5 or 7 digits) and mistyped phone numbers.
     text = masker.replace(_LONG_NUMBER, "NUMBER", text)
 
     return text, masker.mapping
+
+
+# ---------------------------------------------------------------------------
+# Last gate before an LLM call
+# ---------------------------------------------------------------------------
+# mask_text() can only hide what it knows (the values from the TMS) or what has
+# a clear shape (phones, emails, long numbers, a title with a name). A name it
+# has never seen, such as "meri beti Priya Sharma le legi", has no shape. So
+# after masking we look for three hints that personal data is still there. If
+# any is found, the text is not sent to the LLM at all. Not asking the LLM is
+# always safe: the customer just gets a clarifying question.
+
+# Hint 1: a number of 3 or more digits (a house number, part of an ID, an amount).
+_DIGIT_RUN = re.compile(r"\d{3,}")
+
+# Hint 2: a word that is usually followed by a person's name. These are
+# titles, family words and "name" itself, in each of the four languages.
+_NAME_HINTS_EN = (
+    "mr", "mrs", "ms", "dr", "wife", "husband", "brother", "sister", "son",
+    "daughter", "father", "mother", "dad", "mom", "mum", "uncle", "aunt", "aunty",
+    "auntie", "friend", "neighbour", "neighbor", "name", "named",
+)
+_NAME_HINTS_HINGLISH = (
+    "shri", "shree", "sri", "smt", "shrimati", "bhai", "bhaiya", "bhaiyya", "behen",
+    "behan", "didi", "beti", "beta", "papa", "mummy", "mammi", "maa", "pitaji",
+    "mataji", "pati", "patni", "biwi", "chacha", "chachi", "mama", "mami", "dost",
+    "padosi", "naam",
+)
+_NAME_HINTS_HI = (
+    "श्री", "श्रीमती", "भाई", "भैया", "बहन", "दीदी", "बेटी", "बेटा", "पापा", "मम्मी",
+    "माँ", "मां", "पिताजी", "पति", "पत्नी", "चाचा", "मामा", "दोस्त", "पड़ोसी", "नाम",
+)
+_NAME_HINTS_TA = (
+    "திரு", "திருமதி", "அண்ணா", "அண்ணன்", "தம்பி", "அக்கா", "தங்கை", "மகன்", "மகள்",
+    "அப்பா", "அம்மா", "கணவர்", "மனைவி", "நண்பர்", "பெயர்",
+)
+# English, Hinglish and Hindi hints must be whole words ("son" is not a hint
+# inside "sona"). Tamil joins endings to a word ("அம்மாவிடம்" = to mother), so
+# a Tamil hint only has to be the start of a word.
+_WHOLE_WORD_HINTS = "|".join(_NAME_HINTS_EN + _NAME_HINTS_HINGLISH + _NAME_HINTS_HI)
+_WORD_START_HINTS = "|".join(_NAME_HINTS_TA)
+_NAME_HINT_THEN_WORD = re.compile(
+    rf"(?<![{_NAME_CHARS}])"                             # start of a word
+    rf"(?:(?:{_WHOLE_WORD_HINTS})(?![{_NAME_CHARS}])"    # the hint, as a whole word
+    rf"|(?:{_WORD_START_HINTS})[\u0B80-\u0BFF]*)"        # or a Tamil hint with any ending
+    rf"[^{_NAME_CHARS}]+[{_NAME_CHARS}]",                # a gap, then another word
+    re.IGNORECASE,
+)
+
+_SENTENCE_ENDS = (".", "!", "?", "।")
+_EDGE_PUNCTUATION = ".,;:!?।\"'()"
+
+
+def _has_two_capitalised_words_in_a_row(text: str) -> bool:
+    """Hint 3: "Priya Sharma" in the middle of a sentence looks like a full name.
+
+    The first word of a sentence is skipped, because it has a capital letter
+    whatever it is ("Please Call me" is not a name, "call Priya Sharma" is).
+    Hindi and Tamil have no capital letters, so this hint only helps with
+    Roman script.
+    """
+    previous_looks_like_a_name = False
+    at_sentence_start = True
+    for word in text.split():
+        bare = word.strip(_EDGE_PUNCTUATION)
+        capitalised = len(bare) >= 2 and bare.isalpha() and bare[0].isupper()
+        if capitalised and previous_looks_like_a_name:
+            return True
+        previous_looks_like_a_name = capitalised and not at_sentence_start
+        at_sentence_start = word.endswith(_SENTENCE_ENDS)
+    return False
+
+
+def still_looks_personal(masked_text: str) -> bool:
+    """True if text that has already been masked may still hold personal data.
+
+    Used as the last gate before an LLM call (see agent/llm.py). It leans
+    towards True on purpose: a wrong True costs one clarifying question, a
+    wrong False sends somebody's name or number to a third party.
+    """
+    # Placeholders are safe, and their own digits ("[PINCODE_1]") must not count.
+    text = _PLACEHOLDER.sub(" ", masked_text)
+    if _DIGIT_RUN.search(text):
+        return True
+    if _NAME_HINT_THEN_WORD.search(text):
+        return True
+    return _has_two_capitalised_words_in_a_row(text)
 
 
 def unmask(text: str, mapping: dict) -> str:

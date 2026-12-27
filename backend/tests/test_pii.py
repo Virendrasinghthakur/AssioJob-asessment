@@ -209,3 +209,96 @@ def test_safe_detail_does_not_change_the_original():
     detail = {"phone": "9167021521", "address": {"line1": "Flat 302"}}
     pii.safe_detail(detail)
     assert detail == {"phone": "9167021521", "address": {"line1": "Flat 302"}}
+
+
+# ---- more shapes of the same personal detail -----------------------------------
+
+@pytest.mark.parametrize("phone", [
+    "987.654.3210",             # dots between the groups
+    "98765.43210",
+    "0091 9876543210",          # 00 is another way to write the + of +91
+    "00919876543210",
+])
+def test_dotted_and_0091_phones_are_masked(phone):
+    message = f"whatsapp {phone} please"
+    masked, mapping = pii.mask_text(message)
+    assert masked == "whatsapp [PHONE] please"
+    assert pii.unmask(masked, mapping) == message
+
+
+@pytest.mark.parametrize("number", ["1234 5678 9012", "1234-5678-9012", "9234 5678 9012"])
+def test_aadhaar_style_number_is_masked_whole(number):
+    message = f"my aadhaar {number} hai"
+    masked, mapping = pii.mask_text(message)
+    assert masked == "my aadhaar [NUMBER_1] hai"
+    assert pii.unmask(masked, mapping) == message
+
+
+@pytest.mark.parametrize("written", [
+    "RAVIKUMAR", "ravikumar", "ravi_kumar", "Ravi.Kumar", "RAVI  KUMAR", "ravi-kumar",
+])
+def test_known_name_is_masked_however_it_is_joined(written):
+    message = f"this is {written} speaking"
+    masked, mapping = pii.mask_text(message, KNOWN)
+    assert masked == "this is [NAME] speaking"
+    assert pii.unmask(masked, mapping) == message
+
+
+def test_one_name_word_next_to_an_underscore_is_masked():
+    masked, _ = pii.mask_text("id ravi_1990", KNOWN)
+    assert masked == "id [NAME]_1990"
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("give it to Mrs Sharma next door", "give it to [NAME] next door"),
+    ("Mr. Rao will collect", "[NAME] will collect"),
+    ("shri verma ko de dena", "[NAME] ko de dena"),
+    ("श्री वर्मा को दे दो", "[NAME] को दे दो"),
+    ("திருமதி லட்சுமி வாங்குவார்", "[NAME] வாங்குவார்"),
+])
+def test_title_and_the_name_after_it_are_masked(message, expected):
+    masked, mapping = pii.mask_text(message)
+    assert masked == expected
+    assert pii.unmask(masked, mapping) == message
+
+
+def test_miss_call_is_not_a_title():
+    masked, _ = pii.mask_text("miss call de dena")
+    assert masked == "miss call de dena"
+
+
+# ---- still_looks_personal: the last gate before an LLM call --------------------
+
+@pytest.mark.parametrize("masked_text", [
+    "house 4521",                               # a number of 3+ digits
+    "room १२३ में",                              # the same in Devanagari digits
+    "meri beti Priya Sharma le legi",           # family word, then a name
+    "meri beti priya le legi",                  # also without capital letters
+    "भाई सुरेश ले लेगा",
+    "मेरा नाम सुरेश है",
+    "என் தம்பி முருகன் வாங்குவான்",
+    "அம்மாவிடம் கொடுங்கள்",                      # Tamil ending joined to the hint
+    "my name is [NAME] and wife is Sunita",
+    "please call Priya Sharma",                 # two capitalised words in a row
+    "Hello Priya Sharma here",
+    "Mr [NAME] here",                           # a title is left over
+])
+def test_gate_finds_what_masking_could_not_hide(masked_text):
+    assert pii.still_looks_personal(masked_text) is True
+
+
+@pytest.mark.parametrize("masked_text", [
+    "main abhi bahar hu",
+    "kab aayega mera parcel",
+    "I am out of station till Monday, come after 6",
+    "Please Call me later",                     # capital letters at a sentence start only
+    "Not now. Come on Friday",
+    "call me on [PHONE], pin [PINCODE_1]",      # digits inside placeholders do not count
+    "[NAME] here, come at 10",
+    "beta",                                     # a family word with nothing after it
+    "sona nahi chahiye",                        # "son" inside another word
+    "मुझे अब नहीं चाहिए",
+    "எனக்கு வேண்டாம்",
+])
+def test_gate_lets_ordinary_text_through(masked_text):
+    assert pii.still_looks_personal(masked_text) is False
