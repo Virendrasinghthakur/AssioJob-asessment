@@ -7,16 +7,41 @@ import os
 from pathlib import Path
 
 
+def _without_comment(value: str) -> str:
+    """Cut a trailing `# comment` off a value from the .env file.
+
+    A `#` starts a comment only at the very start of the value or after a
+    space or tab. A `#` in the middle of a word stays, because a URL or a
+    password may contain one (`https://site/#top`, `pa#ss`).
+    A value in quotes is left exactly as it is.
+    """
+    value = value.strip()
+    if value.startswith(('"', "'")):
+        return value
+    for position, character in enumerate(value):
+        if character == "#" and (position == 0 or value[position - 1] in " \t"):
+            return value[:position].strip()
+    return value
+
+
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    """One line of the .env file as (name, value); None for a blank line or a comment."""
+    line = line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    name, value = line.split("=", 1)
+    return name.strip(), _without_comment(value)
+
+
 def _load_env_file() -> None:
     env_file = Path(__file__).resolve().parents[2] / ".env"
     if not env_file.exists():
         return
     for line in env_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        os.environ.setdefault(name.strip(), value.strip())
+        parsed = _parse_env_line(line)
+        if parsed is not None:
+            name, value = parsed
+            os.environ.setdefault(name, value)     # a real environment variable wins
 
 
 def _bool(name: str, default: str = "false") -> bool:

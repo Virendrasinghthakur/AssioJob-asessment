@@ -1,9 +1,11 @@
 """FastAPI app: routers, CORS and the background scheduler."""
 import logging
+import traceback
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app import config, jobs
 from app.api import chat as chat_api
@@ -13,6 +15,7 @@ from app.api import webhook as webhook_api
 # Our own loggers at INFO, so job counts and webhook payload keys show in the deploy logs.
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("app").setLevel(logging.INFO)
+log = logging.getLogger(__name__)
 
 
 class NoQueryStringInAccessLog(logging.Filter):
@@ -55,18 +58,88 @@ def cors_settings(frontend_origin: str) -> dict:
     return {"allow_origin_regex": LOCAL_ORIGINS_REGEX}
 
 
+class CatchServerErrors:
+    """Turn any unexpected error in an endpoint into a JSON 500.
+
+    Without this, FastAPI answers a crash from its outermost layer, which sits
+    OUTSIDE the CORS middleware. The 500 then has no CORS headers, the browser
+    hides it from the page, and the frontend believes the server is asleep and
+    retries for a minute. This class is placed INSIDE the CORS middleware (see
+    add_middleware_stack), so its 500 gets the headers like any other response.
+
+    It is written as a plain ASGI middleware (a callable that wraps the app)
+    because it must not touch the long-lived event streams.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":             # start-up / shut-down messages: pass through
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_and_remember(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_and_remember)
+        except Exception as exc:
+            # Only the error's type and where it was raised. Never its message:
+            # a database error message can contain the values of a row (PII).
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            log.error("unhandled %s on %s %s (raised at %s:%s)", type(exc).__name__,
+                      scope["method"], scope["path"], frame.filename, frame.lineno)
+            if response_started:
+                raise       # part of an answer is already sent (a stream); a second one is impossible
+            response = JSONResponse(status_code=500, content={"detail": "Something went wrong on the server"})
+            await response(scope, receive, send)
+
+
+def add_middleware_stack(app: FastAPI, frontend_origin: str) -> None:
+    """Add the two middlewares in the order that matters.
+
+    The middleware added LAST is the outermost one. CORS must be outside
+    CatchServerErrors so that it can put its headers on the 500 as well.
+    """
+    app.add_middleware(CatchServerErrors)
+    # The frontend is served from another origin. No cookies are used, so no credentials.
+    app.add_middleware(CORSMiddleware, allow_methods=["GET", "POST", "PUT"], allow_headers=["Content-Type"],
+                       **cors_settings(frontend_origin))
+
+
+def startup_warnings() -> list[str]:
+    """Settings that are missing in a way that breaks the live service quietly.
+
+    The app still starts without them (so /health is 200), which makes the
+    mistake easy to miss. Only the variable NAMES are mentioned, never a value.
+    """
+    warnings = []
+    if not config.DATABASE_URL:
+        warnings.append("DATABASE_URL is not set: every endpoint that needs the database answers 503")
+    if not config.EVAL_HOOKS_ENABLED:
+        warnings.append("EVAL_HOOKS_ENABLED is not true: the graders' hooks under /api/eval return 404")
+    if not config.TMS_API_KEY:
+        warnings.append("TMS_API_KEY is empty: the poller, the webhook and 'simulate NDR' cannot reach the TMS")
+    return warnings
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    for warning in startup_warnings():
+        log.warning("configuration: %s", warning)
     jobs.start_scheduler()      # poller, reminders, hand-overs
     yield
     jobs.stop_scheduler()
 
 
 app = FastAPI(title="Dellivery NDR Rescue", lifespan=lifespan)
-
-# The frontend is served from another origin. No cookies are used, so no credentials.
-app.add_middleware(CORSMiddleware, allow_methods=["GET", "POST", "PUT"], allow_headers=["Content-Type"],
-                   **cors_settings(config.FRONTEND_ORIGIN))
+add_middleware_stack(app, config.FRONTEND_ORIGIN)
 
 
 @app.get("/health")

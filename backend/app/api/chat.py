@@ -40,14 +40,21 @@ class MessageRequest(BaseModel):
 # Helpers shared with api/ops.py
 # ---------------------------------------------------------------------------
 
-def clean_text(text: str) -> str:
+def without_nul(text: str) -> str:
+    """Remove NUL characters. Postgres refuses to store or compare a text that
+    contains one, and the request would end as a 500."""
+    return text.replace("\x00", "")
+
+
+def clean_text(text: str, allow_empty: bool = False) -> str:
     """Trim the text and reject it if it is empty or too long.
 
     We raise the 422 ourselves (instead of using pydantic limits) so that
     `detail` is one readable sentence the frontend can show as it is.
+    `allow_empty` is for the eval hook, which has always accepted an empty text.
     """
-    text = text.strip()
-    if not text:
+    text = without_nul(text).strip()
+    if not text and not allow_empty:
         raise HTTPException(status_code=422, detail="The message is empty")
     if len(text) > MAX_TEXT_LENGTH:
         raise HTTPException(status_code=422, detail=f"The message is longer than {MAX_TEXT_LENGTH} characters")
@@ -55,7 +62,8 @@ def clean_text(text: str) -> str:
 
 
 async def load_conversation(session: AsyncSession, conversation_id: str) -> Conversation:
-    conversation = await session.get(Conversation, conversation_id)
+    # An id with a NUL character cannot exist, and Postgres would fail on the lookup.
+    conversation = None if "\x00" in conversation_id else await session.get(Conversation, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="No such conversation")
     return conversation

@@ -1,23 +1,28 @@
-"""The app shell in main.py: who may call the API from a browser (CORS), and
-what the access log is allowed to contain."""
+"""The app shell in main.py: who may call the API from a browser (CORS), what
+the access log is allowed to contain, what happens when an endpoint crashes,
+and how the settings are read (config.py, db.py)."""
 import logging
+from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI
 
-from app.main import NoQueryStringInAccessLog, cors_settings
+from app import config, db, main
+from app.main import NoQueryStringInAccessLog, add_middleware_stack
 
 
 def app_with_cors(frontend_origin: str) -> FastAPI:
-    """A tiny app with the same CORS rules as the real one."""
+    """A tiny app with the same middlewares, in the same order, as the real one."""
     app = FastAPI()
-    app.add_middleware(CORSMiddleware, allow_methods=["GET", "POST", "PUT"], allow_headers=["Content-Type"],
-                       **cors_settings(frontend_origin))
+    add_middleware_stack(app, frontend_origin)
 
     @app.get("/ping")
     async def ping() -> dict:
         return {"ok": True}
+
+    @app.get("/crash")
+    async def crash() -> dict:
+        raise RuntimeError("row value: Ravi Kumar 9167021521")     # stands in for a database error
 
     return app
 
@@ -97,3 +102,84 @@ def test_chat_link_uses_the_first_frontend_origin(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(config)        # back to the real settings for the other tests
+
+
+async def test_a_crashing_endpoint_answers_500_with_cors_headers_and_logs_no_message(caplog):
+    app = app_with_cors("")
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.get("/crash", headers={"Origin": "http://localhost:5173"})
+            stranger = await http.get("/crash", headers={"Origin": "https://evil.example"})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Something went wrong on the server"}
+    # Without this header the browser hides the 500 and the page thinks the server is asleep.
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert stranger.status_code == 500
+    assert "access-control-allow-origin" not in stranger.headers
+
+    # The log names the error type and the path, never the message (it can hold row values).
+    assert "RuntimeError" in caplog.text and "/crash" in caplog.text
+    assert "Ravi" not in caplog.text and "9167021521" not in caplog.text
+
+
+async def test_without_a_database_the_endpoints_answer_503(monkeypatch):
+    monkeypatch.setattr(db, "SessionLocal", None)       # what db.py leaves when DATABASE_URL is missing
+    app = FastAPI()
+
+    @app.get("/rows")
+    async def rows(session=Depends(db.get_session)) -> dict:
+        return {}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get("/rows")
+    assert response.status_code == 503
+    assert "DATABASE_URL" in response.json()["detail"]
+
+
+def test_startup_warnings_name_what_is_missing_but_never_a_value(monkeypatch):
+    monkeypatch.setattr(config, "DATABASE_URL", "postgresql://user:SECRET-PASSWORD@host/db")
+    monkeypatch.setattr(config, "EVAL_HOOKS_ENABLED", True)
+    monkeypatch.setattr(config, "TMS_API_KEY", "SECRET-KEY")
+    assert main.startup_warnings() == []
+
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    monkeypatch.setattr(config, "EVAL_HOOKS_ENABLED", False)
+    monkeypatch.setattr(config, "TMS_API_KEY", "")
+    warnings = main.startup_warnings()
+    assert [warning.split(" ")[0] for warning in warnings] == ["DATABASE_URL", "EVAL_HOOKS_ENABLED", "TMS_API_KEY"]
+
+    # One missing, two set: the warning must not repeat the values that are set.
+    monkeypatch.setattr(config, "DATABASE_URL", "postgresql://user:SECRET-PASSWORD@host/db")
+    monkeypatch.setattr(config, "TMS_API_KEY", "SECRET-KEY")
+    assert "SECRET" not in " ".join(main.startup_warnings())
+
+
+def test_env_file_line_drops_a_trailing_comment_but_keeps_a_hash_inside_a_value():
+    parse = config._parse_env_line
+    # The line that broke CORS after `cp .env.example .env`.
+    assert parse("FRONTEND_ORIGIN=              # empty: only localhost") == ("FRONTEND_ORIGIN", "")
+    assert parse("POLL_INTERVAL_SECONDS=300    # one full sweep") == ("POLL_INTERVAL_SECONDS", "300")
+    assert parse("NAME=value\t# after a tab") == ("NAME", "value")
+    # A # that does not follow a space is part of the value.
+    assert parse("FRONTEND_ORIGIN=https://site.example/#top") == ("FRONTEND_ORIGIN", "https://site.example/#top")
+    assert parse("DATABASE_URL=postgresql://user:pa#ss@host/db?a=1&b=2") == (
+        "DATABASE_URL", "postgresql://user:pa#ss@host/db?a=1&b=2")
+    assert parse('OPS_CONTACT="desk # 4"') == ("OPS_CONTACT", '"desk # 4"')      # quoted: untouched
+    assert parse(" SPACED = yes ") == ("SPACED", "yes")
+    for not_a_setting in ("", "   ", "# a comment", "#NAME=value", "no equals sign"):
+        assert parse(not_a_setting) is None
+
+
+def test_env_example_gives_usable_values_when_copied_as_it_is():
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    values = {}
+    for line in example.read_text(encoding="utf-8").splitlines():
+        # Comments live on their own lines; a value must never carry one.
+        assert line.startswith("#") or "#" not in line, line
+        parsed = config._parse_env_line(line)
+        if parsed is not None:
+            values[parsed[0]] = parsed[1]
+    assert values["FRONTEND_ORIGIN"] == ""              # so only localhost may call, and CORS works locally
+    assert values["EVAL_HOOKS_ENABLED"] == "true"
+    assert main.cors_settings(values["FRONTEND_ORIGIN"]) == {"allow_origin_regex": main.LOCAL_ORIGINS_REGEX}

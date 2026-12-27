@@ -2,6 +2,7 @@
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -51,5 +52,8 @@ SessionLocal = async_sessionmaker(engine, expire_on_commit=False) if engine else
 
 async def get_session():
     """FastAPI dependency: one session per request."""
+    if SessionLocal is None:
+        # No DATABASE_URL: answer with a clear 503 instead of crashing on `None()`.
+        raise HTTPException(status_code=503, detail="The database is not configured on the server (DATABASE_URL is not set)")
     async with SessionLocal() as session:
         yield session

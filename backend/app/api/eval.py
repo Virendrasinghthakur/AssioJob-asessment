@@ -8,8 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import events
 from app.agent import machine
+from app.api.chat import clean_text, load_conversation
 from app.db import get_session
-from app.models import Conversation, Shipment
+from app.models import Shipment
 from app.tms.client import TMSError, TMSUnavailable, get_client
 
 router = APIRouter(prefix="/api/eval")
@@ -45,12 +46,14 @@ async def start(body: StartRequest, session: AsyncSession = Depends(get_session)
 @router.post("/conversations/{conversation_id}/messages")
 async def message(conversation_id: str, body: MessageRequest, session: AsyncSession = Depends(get_session)) -> dict:
     """Deliver one customer message. Returns after the agent has finished, including any TMS write."""
-    conversation = await session.get(Conversation, conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="No such conversation")
+    # The same limits as the customer chat: at most 2,000 characters (422 beyond
+    # that) and no NUL character. Without them one huge text would be parsed,
+    # stored and sent back to the console in every list row.
+    text = clean_text(body.text, allow_empty=True)
+    conversation = await load_conversation(session, conversation_id)     # 404 if unknown
     shipment = await session.get(Shipment, conversation.awb)
     client = get_client(conversation.tms_api_key)     # the key this conversation started with
 
-    replies = await machine.handle_customer_message(session, conversation, shipment, body.text, client)
+    replies = await machine.handle_customer_message(session, conversation, shipment, text, client)
     events.publish_conversation_changed(conversation.id, replies)
     return {"messages": [{"text": m.text} for m in replies]}

@@ -4,6 +4,7 @@ Few and broad on purpose: every test here uses the remote Postgres test schema
 (about 10 seconds each). The list and metrics tests share one hand-built data
 set, described in `seed()`, so the expected numbers can be checked by hand.
 """
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -103,6 +104,10 @@ async def test_list_sort_filters_and_pagination(session_factory):
         assert await ids(http, "?q=BOAT") == ["c2", "c5"]                 # brand
         assert await ids(http, "?q=pune") == ["c2"]                       # city
         assert await ids(http, "?q=%25") == []                            # a typed % is not a wildcard
+        # A NUL character (Postgres cannot compare it) is dropped instead of causing a 500.
+        assert await ids(http, "?q=pri%00ya") == ["c2"]
+        assert await ids(http, "?state=clo%00sed&brand=wakefit%00") == ["c1"]
+        assert (await http.get("/api/ops/conversations/c%001")).status_code == 404
         assert await ids(http, "?state=closed&brand=wakefit") == ["c1"]
 
         # The tabs, and the outcome filter behind the donut chart.
@@ -119,6 +124,14 @@ async def test_list_sort_filters_and_pagination(session_factory):
         assert await ids(http, "?per_page=2&page=4") == []
         assert (await http.get("/api/ops/conversations?per_page=101")).status_code == 422
         assert (await http.get("/api/ops/conversations?page=0")).status_code == 422
+
+        # A very long last message reaches the list only as a short preview.
+        async with session_factory() as session:
+            session.add(Message(conversation_id="c6", sender="customer", text="x" * 5000, created_at=minutes(90)))
+            await session.commit()
+        first = (await http.get("/api/ops/conversations?per_page=1")).json()["data"][0]
+        assert (first["id"], first["last_message"]) == ("c6", "x" * ops.LAST_MESSAGE_PREVIEW_LENGTH)
+        assert len((await http.get("/api/ops/conversations/c6")).json()["messages"][0]["text"]) == 5000    # the detail keeps it whole
 
 
 async def test_metrics_empty_then_hand_checked_numbers(session_factory, monkeypatch):
@@ -146,6 +159,20 @@ async def test_metrics_empty_then_hand_checked_numbers(session_factory, monkeypa
             "by_reason": {"CUSTOMER_NOT_REACHABLE": 3, "ADDRESS_ISSUE": 1, "CUSTOMER_REFUSED": 1, "COD_NOT_READY": 1},
             "cost_per_rescued_inr": 4.5,        # (5 x 1.5 + 3 x 0.5) / 2
         }
+        before = (await http.get("/api/ops/metrics")).json()
+
+        # The shipment of c1 was started a second time earlier on: that older
+        # conversation got an agent message and was then closed as `superseded`.
+        # It is the same shipment, so no number may change except by_outcome.
+        async with session_factory() as session:
+            session.add(Conversation(id="c0", awb="DLVB0001", state="closed", language="en", outcome="superseded",
+                                     tms_api_key="k", created_at=T0, resolved_at=minutes(2)))
+            await session.flush()
+            session.add(Message(conversation_id="c0", sender="agent", text="opening of c0", created_at=minutes(1)))
+            await session.commit()
+        after = (await http.get("/api/ops/metrics")).json()
+        assert after["by_outcome"] == {**before["by_outcome"], "superseded": 1}
+        assert {**after, "by_outcome": before["by_outcome"]} == before     # total 6, contacted 5, rescued 40 %
 
 
 async def test_detail_shows_timeline_and_writes_but_no_phone_or_tms_response(session_factory):
@@ -163,7 +190,8 @@ async def test_detail_shows_timeline_and_writes_but_no_phone_or_tms_response(ses
         detail = response.json()
         assert set(detail) == {"conversation", "shipment", "messages", "timeline", "tms_writes"}
         assert set(detail["conversation"]) == SUMMARY_KEYS
-        assert detail["conversation"]["last_message"] == detail["messages"][-1]["text"]
+        # The summary carries a preview of the last message; the full text is in `messages`.
+        assert detail["conversation"]["last_message"] == detail["messages"][-1]["text"][:ops.LAST_MESSAGE_PREVIEW_LENGTH]
 
         assert detail["shipment"] == {
             "awb": "DLVS0002", "brand": "Wakefit", "reason_code": "CUSTOMER_NOT_REACHABLE",
@@ -288,8 +316,20 @@ async def test_ops_message_guard_and_conflicts(session_factory, monkeypatch):
         assert list(ops_messages) == []
 
 
+def test_simulation_allowance_is_a_rolling_minute(monkeypatch):
+    monkeypatch.setattr(ops, "_simulation_times", deque())
+    monkeypatch.setattr(ops, "SIMULATIONS_PER_MINUTE", 2)
+    assert ops._simulation_allowed(100.0) is True
+    assert ops._simulation_allowed(130.0) is True
+    assert ops._simulation_allowed(159.0) is False      # two in the last 60 seconds already
+    assert ops._simulation_allowed(160.0) is True       # the one at 100 is a minute old now
+    assert ops._simulation_allowed(161.0) is False      # 130 and 160 still count
+    assert list(ops._simulation_times) == [130.0, 160.0]    # refused calls are not counted
+
+
 async def test_simulate_ndr_opens_a_conversation_and_maps_tms_errors(session_factory, monkeypatch):
     tms = use_fakes(monkeypatch, chat, ops)
+    monkeypatch.setattr(ops, "_simulation_times", deque())     # a fresh allowance for this test
     monkeypatch.setattr(config, "TMS_API_KEY", "sandbox-key")
     async with api_client(make_app(session_factory, ops.router, chat.router)) as http:
         created = await http.post("/api/ops/simulate-ndr", json={"reason_code": "ADDRESS_ISSUE", "language": "ta"})
@@ -312,6 +352,14 @@ async def test_simulate_ndr_opens_a_conversation_and_maps_tms_errors(session_fac
         tms.create_error = TMSError(401, "UNAUTHORIZED", "bad key")
         failed = await http.post("/api/ops/simulate-ndr", json={"reason_code": "COD_NOT_READY", "language": None})
         assert failed.status_code == 502 and "UNAUTHORIZED" in failed.json()["detail"]
+
+        # The allowance for this minute is used up: 429, and the TMS is not called.
+        tms.create_error = None
+        assert len(ops._simulation_times) == 3              # the three calls above that reached the TMS
+        monkeypatch.setattr(ops, "SIMULATIONS_PER_MINUTE", 3)
+        throttled = await http.post("/api/ops/simulate-ndr", json={"reason_code": "ADDRESS_ISSUE", "language": "ta"})
+        assert throttled.status_code == 429 and isinstance(throttled.json()["detail"], str)
+        assert len(tms.created) == 1
 
 
 async def test_brand_config_create_update_list_and_validation(session_factory):

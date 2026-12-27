@@ -145,6 +145,8 @@ async def test_chat_scenario_reschedule_without_leaking_pii(session_factory, mon
         assert (await http.post(f"{base}/messages", json={"text": "   "})).status_code == 422
         assert (await http.post(f"{base}/messages", json={"text": "a" * 2001})).status_code == 422
         assert (await http.post(f"{base}/messages", json={})).status_code == 422
+        assert (await http.post(f"{base}/messages", json={"text": " \x00 "})).status_code == 422   # nothing left
+        assert (await http.get("/api/chat/no%00pe")).status_code == 404      # a NUL would make Postgres fail
         assert (await http.get("/api/chat/nope")).status_code == 404
         assert (await http.post("/api/chat/nope/messages", json={"text": "hi"})).status_code == 404
         assert (await http.get("/api/chat/nope/events")).status_code == 404
@@ -176,6 +178,11 @@ async def test_event_stream_delivers_events_and_unsubscribes():
     assert "chat:abc" in events._queues
     await stream.aclose()
     assert "chat:abc" not in events._queues
+
+
+def test_clean_text_trims_and_removes_nul_characters():
+    assert chat.clean_text("  to\x00morrow  ") == "tomorrow"
+    assert chat.clean_text(" \x00 ", allow_empty=True) == ""       # the eval hook accepts an empty text
 
 
 def test_sse_response_has_the_streaming_headers():

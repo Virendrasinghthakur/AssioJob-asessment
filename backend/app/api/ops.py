@@ -6,6 +6,8 @@ Two rules run through this file:
 - The database is remote, so every screen is built from a few SQL statements,
   never from one query per row.
 """
+import time
+from collections import deque
 from datetime import datetime
 from typing import Literal
 
@@ -17,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import config, events
 from app.agent import machine, templates
-from app.api.chat import MessageRequest, clean_text, load_conversation, load_messages, sse_response
+from app.api.chat import MessageRequest, clean_text, load_conversation, load_messages, sse_response, without_nul
 from app.db import get_session
 from app.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent, TmsWrite
 from app.safety import guard, pii
@@ -35,6 +37,13 @@ TONES = ("friendly", "formal")
 ACTIONS = ("reattempt", "address_update", "prepaid", "rto")
 LANGUAGES = ("en", "hinglish", "hi", "ta")
 MAX_PER_PAGE = 100
+LAST_MESSAGE_PREVIEW_LENGTH = 200       # the list shows one line per conversation, not whole messages
+
+# "Simulate an NDR" needs no login, and every call creates a permanent NDR in the
+# sandbox and uses the rate limiter that real customer writes wait on.
+# So the whole process allows only a few per minute.
+SIMULATIONS_PER_MINUTE = 10
+_simulation_times: deque[float] = deque()       # when the last few simulations happened (time.monotonic)
 
 
 class SimulateRequest(BaseModel):
@@ -61,7 +70,9 @@ def _latest_message():
     """
     ranked = select(
         Message.conversation_id,
-        Message.text,
+        # left(): only the start of the text leaves the database. The list shows
+        # one line, and a very long message would be sent with every row.
+        func.left(Message.text, LAST_MESSAGE_PREVIEW_LENGTH).label("text"),
         Message.created_at,
         func.row_number().over(partition_by=Message.conversation_id, order_by=Message.id.desc()).label("position"),
     ).subquery()
@@ -106,7 +117,8 @@ def _summary(conversation: Conversation, shipment: Shipment, last_text, last_at)
 async def _load_summary(session: AsyncSession, conversation_id: str) -> tuple[dict, Shipment]:
     """One conversation as a summary, plus its shipment row. 404 if unknown."""
     query = _summary_query(_latest_message()).where(Conversation.id == conversation_id)
-    row = (await session.execute(query)).first()
+    # An id with a NUL character cannot exist, and Postgres would fail on the lookup.
+    row = None if "\x00" in conversation_id else (await session.execute(query)).first()
     if row is None:
         raise HTTPException(status_code=404, detail="No such conversation")
     conversation, shipment, last_text, last_at = row
@@ -174,6 +186,11 @@ async def list_conversations(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """The live list: newest activity first, conversations without messages last."""
+    # Postgres fails on a NUL character in a text it has to compare, so drop it from every typed filter.
+    state, reason_code, language, brand, q, outcome = (
+        without_nul(value) if value else value
+        for value in (state, reason_code, language, brand, q, outcome)
+    )
     conditions = _list_conditions(state, reason_code, language, brand, q, view, outcome)
 
     count_query = (
@@ -339,6 +356,17 @@ async def send_ops_message(conversation_id: str, body: MessageRequest,
 # Metrics
 # ---------------------------------------------------------------------------
 
+def _not_superseded():
+    """Leave out conversations that were closed only because a newer one for the
+    same shipment replaced them. Counting both would count one shipment twice
+    and push the rescued percentage down.
+
+    `is_distinct_from` is used instead of `!=` because most outcomes are NULL
+    (still open), and in SQL `NULL != 'superseded'` is not true.
+    """
+    return Conversation.outcome.is_distinct_from("superseded")
+
+
 def _count_conversations(*conditions):
     """A scalar subquery: how many conversations match the conditions."""
     return select(func.count()).select_from(Conversation).where(*conditions).scalar_subquery()
@@ -348,7 +376,8 @@ def _totals_query():
     """All the single numbers in one statement (one round trip to the database)."""
     contacted = (
         select(func.count(func.distinct(Message.conversation_id)))
-        .where(Message.sender == "agent")
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(Message.sender == "agent", _not_superseded())
         .scalar_subquery()
     )
     llm_calls = (
@@ -365,7 +394,7 @@ def _totals_query():
         .scalar_subquery()
     )
     return select(
-        _count_conversations().label("total"),
+        _count_conversations(_not_superseded()).label("total"),
         contacted.label("contacted"),
         _count_conversations(_needs_person()).label("handed_to_ops"),
         _count_conversations(Conversation.opted_out.is_(True)).label("opted_out"),
@@ -391,12 +420,13 @@ async def metrics(session: AsyncSession = Depends(get_session)) -> dict:
         .where(Conversation.outcome.is_not(None))
         .group_by(Conversation.outcome)
     )
-    by_outcome = {outcome: count for outcome, count in outcome_rows}
+    by_outcome = {outcome: count for outcome, count in outcome_rows}     # the only place `superseded` is counted
 
     reason_rows = await session.execute(
         select(Shipment.reason_code, func.count())
         .select_from(Conversation)
         .join(Shipment, Shipment.awb == Conversation.awb)
+        .where(_not_superseded())
         .group_by(Shipment.reason_code)
     )
     by_reason = {reason: count for reason, count in reason_rows}
@@ -462,6 +492,17 @@ async def prepare_invite(conversation_id: str, session: AsyncSession = Depends(g
 # Simulate an NDR (demo button)
 # ---------------------------------------------------------------------------
 
+def _simulation_allowed(now: float) -> bool:
+    """True, and the call is counted, if fewer than SIMULATIONS_PER_MINUTE
+    simulations happened in the 60 seconds before `now`."""
+    while _simulation_times and now - _simulation_times[0] >= 60:
+        _simulation_times.popleft()             # older than a minute: no longer counts
+    if len(_simulation_times) >= SIMULATIONS_PER_MINUTE:
+        return False
+    _simulation_times.append(now)
+    return True
+
+
 @router.post("/simulate-ndr")
 async def simulate_ndr(body: SimulateRequest, session: AsyncSession = Depends(get_session)) -> dict:
     """Create a test NDR in the TMS sandbox and open a conversation for it."""
@@ -472,6 +513,9 @@ async def simulate_ndr(body: SimulateRequest, session: AsyncSession = Depends(ge
         raise HTTPException(status_code=422, detail=f"language must be one of: {', '.join(SIMULATE_LANGUAGES)}, or left empty")
     if not config.TMS_API_KEY:
         raise HTTPException(status_code=503, detail="TMS_API_KEY is not set on the server")
+    # Checked last, so a request with bad values does not use up the allowance.
+    if not _simulation_allowed(time.monotonic()):
+        raise HTTPException(status_code=429, detail="Too many simulated NDRs in the last minute, please wait and try again")
 
     client = get_client(config.TMS_API_KEY)
     try:
@@ -528,7 +572,7 @@ async def list_brand_config(session: AsyncSession = Depends(get_session)) -> dic
 async def put_brand_config(brand: str, body: BrandConfigRequest,
                            session: AsyncSession = Depends(get_session)) -> dict:
     """Create the settings for a brand, or replace them if they exist."""
-    brand = brand.strip()
+    brand = without_nul(brand).strip()
     if not brand or len(brand) > 80:
         raise HTTPException(status_code=422, detail="brand must be 1 to 80 characters")
     _check_brand_config(body)

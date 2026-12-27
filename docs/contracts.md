@@ -162,11 +162,19 @@ customer_name, customer_phone_masked, city, last_message, last_message_at, creat
 | PUT | `/api/ops/brand-config/{brand}` | `{tone, allowed_actions, languages}` | `BrandConfig` = `{brand, tone, allowed_actions, languages}` |
 | GET | `/api/ops/metrics` | | see below |
 | GET | `/api/ops/events` | | SSE; event `conversation`, data = `{id}` whenever a conversation changes |
-| POST | `/api/ops/simulate-ndr` | `{reason_code, language}` | `{conversation_id, awb}` (creates a sandbox NDR and opens a conversation) |
+| POST | `/api/ops/simulate-ndr` | `{reason_code, language}` | `{conversation_id, awb}` (creates a sandbox NDR and opens a conversation; at most 10 per rolling minute for the whole server, then 429) |
 
 - `shipment` = `{awb, brand, reason_code, payment_mode, cod_amount, address_line1, landmark, city, pincode, customer_name, customer_phone_masked}`
 - `timeline` = `[{id, type, detail, created_at}]`; `tms_writes` = `[{action, status, payload, attempts, error_code, updated_at}]`
 - metrics = `{total, contacted, resolved, rescued, rescued_pct, handed_to_ops, opted_out, median_minutes_to_resolve,
   by_outcome: {outcome: count}, by_reason: {reason_code: count}, cost_per_rescued_inr}`
+- `last_message` in a `ConversationSummary` is a preview: the first 200 characters of the newest message. The full text is in `messages`.
+- Metrics leave `superseded` conversations out of `total`, `contacted` and `by_reason`, so a shipment that was
+  started twice counts once. They appear only in `by_outcome`. `rescued_pct` = rescued / contacted.
+- Errors: our own checks answer `{detail: "one sentence"}`. 422 for bad input (a message is 1 to 2,000 characters,
+  also on the eval message hook, which alone accepts an empty text; NUL
+  characters are removed from messages and filters), 429 for too many simulations, 503 when the database is not
+  configured or the TMS cannot be reached, 500 `Something went wrong on the server` for anything unexpected
+  (still with CORS headers).
 - States: `opened, collecting, awaiting_confirmation, writing, closed, handed_to_ops, opted_out`.
 - Outcomes: `reattempt, address_update, prepaid, rto, opt_out, close_politely, no_reply, superseded`. "Rescued" = reattempt, address_update or prepaid. `superseded` = closed because a newer conversation for the same AWB and TMS key replaced it; never resolved or rescued.
