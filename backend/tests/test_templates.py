@@ -36,6 +36,7 @@ CONTRACT = {
     "done_reattempt": {"day", "slot"},
     "done_address": set(),
     "done_prepaid": {"link"},
+    "done_prepaid_no_link": {"contact"},
     "done_rto": set(),
     "denied": set(),
     "opt_out_confirmed": set(),

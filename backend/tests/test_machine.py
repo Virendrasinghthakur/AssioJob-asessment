@@ -8,8 +8,9 @@ The test database is remote and slow, so there are few tests and each one
 checks many things along the way. Replies are compared with the exact template
 text, which also proves the reply language.
 """
+import asyncio
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select, update
@@ -18,7 +19,7 @@ from app import config, jobs
 from app.agent import machine, templates
 from app.api import ops
 from app.agent.outcome import Parsed
-from app.models import BrandConfig, Conversation, Shipment, TimelineEvent, utcnow
+from app.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent, utcnow
 from app.safety import guard
 from app.tms.client import TMSError, TMSUnavailable
 
@@ -655,6 +656,15 @@ async def test_brand_can_switch_actions_off_but_never_stop(session):
     assert await chat.say("cancel the order") == chat.said("confirm_rto")
 
 
+async def test_a_brand_row_with_no_action_does_not_switch_everything_off(session):
+    session.add(BrandConfig(brand="Empty", tone="friendly", allowed_actions=[], languages=["en"]))
+    await session.commit()
+    chat = await open_chat(session, "BRAND4", brand="Empty")
+    await chat.say("tomorrow morning")
+    await chat.say("yes")
+    assert chat.tms.calls == ["reattempt"]
+
+
 async def test_brand_languages_and_tone(session):
     session.add(BrandConfig(brand="HindiFirst", tone="formal", allowed_actions=list(machine.ACTIONS),
                             languages=["hi", "en"]))
@@ -731,7 +741,12 @@ async def at_read_back(session, awb: str, first_message: str) -> Chat:
 
 
 async def assert_asked_again(chat: Chat, message: str) -> None:
-    """The message must not write; the customer is asked for the yes again."""
+    """The message must not write; the customer is asked for the yes again.
+
+    Each message is judged on its own, so the count of unclear answers is reset
+    first (test_l04_... tests the hand-over after three in a row).
+    """
+    chat.conversation.pending = {key: value for key, value in chat.pending.items() if key != "unclear_count"}
     await chat.say(message)
     assert chat.tms.calls == [], message
     assert chat.state == "awaiting_confirmation", message
@@ -777,7 +792,8 @@ async def test_finding_1_a_refusal_that_starts_with_a_yes_word_is_not_written(se
             chat = await at_read_back(session, f"REFUSE{number}", first_message)
             before = dict(chat.pending)
             await assert_asked_again(chat, message)
-            assert chat.pending == before, message      # the outcome still waits, unchanged
+            still_waiting = {key: value for key, value in chat.pending.items() if key != "unclear_count"}
+            assert still_waiting == before, message     # the outcome still waits, unchanged
 
 
 async def test_finding_2_a_hedged_yes_is_asked_again_and_the_llm_cannot_confirm(session, monkeypatch):
@@ -1140,3 +1156,182 @@ async def test_finding_11_a_hostile_name_or_brand_never_reaches_the_customer(ses
         first_name = name.split(" ")[0]
         assert chat.opening.startswith(f"Hello {first_name}, this is Dellivery about your boAt order. ")
         assert machine.send_reminder(session, chat.conversation, chat.shipment).text.startswith(f"Hello {first_name}, ")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the audit of 27 Dec
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("failure", ["none", "rejected", "unavailable", "unexpected", "cancelled"])
+async def test_h03_the_opt_out_survives_whatever_the_tms_does(session, session_factory, failure, caplog):
+    chat = await open_chat(session, "H03")
+    await chat.say("tomorrow morning")
+    if failure == "rejected":
+        chat.tms.reject_once["opt-out"] = TMSError(422, "SOME_ERROR", "no")
+    if failure == "unavailable":
+        chat.tms.reject_once["opt-out"] = TMSUnavailable("down")
+    if failure == "unexpected":
+        chat.tms.break_once = True
+    if failure == "cancelled":
+        chat.tms.reject_once["opt-out"] = asyncio.CancelledError()
+
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await chat.say("STOP")
+        await session.rollback()            # what the request does when it is cancelled
+    else:
+        assert await chat.say("STOP") == chat.said("opt_out_confirmed")
+        # The API still reads these after the turn.
+        assert (chat.shipment.reason_code, chat.state) == ("CUSTOMER_NOT_REACHABLE", "opted_out")
+    assert chat.tms.calls == ["opt-out"]
+    assert "Asha" not in caplog.text and "9000000000" not in caplog.text
+
+    # Read by another session: it is in the database, with one confirmation.
+    async with session_factory() as other:
+        stored = await other.scalar(select(Conversation).where(Conversation.awb == "H03"))
+        assert (stored.opted_out, stored.state, stored.outcome) == (True, "opted_out", "opt_out")
+        texts = list(await other.scalars(select(Message.text).where(
+            Message.conversation_id == stored.id, Message.sender == "agent")))
+    assert texts.count(templates.render("opt_out_confirmed", "en")) == 1
+
+    later = utcnow() + timedelta(minutes=config.REMINDER_AFTER_MINUTES + 5)
+    assert await jobs.send_reminders(session_factory, now=later) == 0
+
+
+async def test_m01_a_request_for_the_parcel_at_the_return_read_back_drops_the_return(session):
+    for number, message in enumerate(["no wait, please deliver it", "yes send it back to me", "Yes, send it back to my home"]):
+        chat = await at_read_back(session, f"M01-{number}", "cancel the order")
+        assert await chat.say(message) == chat.said("ask_day_and_slot"), message
+        assert chat.pending == {"intent": "reattempt"}
+        await chat.say("yes")                       # confirms nothing now
+        assert chat.tms.calls == [], message
+        await chat.say("tomorrow morning")
+        await chat.say("yes")
+        assert chat.tms.calls == ["reattempt"], message
+    # A yes that also asks for the parcel is not a yes to the return.
+    chat = await at_read_back(session, "M01-BOTH", "cancel the order")
+    await chat.say("yes cancel. no wait, deliver it")
+    assert chat.tms.calls == []
+    # Real returns are still confirmed.
+    for number, message in enumerate(["yes, send it back", "haan wapas bhej do", "Yes, return it"]):
+        chat = await at_read_back(session, f"M01-RETURN{number}", "cancel the order")
+        await chat.say(message)
+        assert chat.tms.calls == ["rto"], message
+
+
+@pytest.mark.parametrize("line1, expected", [
+    ("Flat 12", True), ("H.No. 4-5/2", True), ("12B, MG Road", True), ("B-204", True), ("Plot 7", True),
+    ("मकान नंबर 12", True), ("मकान नंबर १२", True), ("கதவு எண் ௧௨", True), ("MG Road 45", True),
+    ("Block 7, 2nd Main", True), ("Gandhi Nagar", False), ("MG Road 2nd cross", False), ("Sector 21", False),
+    ("gali no 3, Shiv Colony", False), ("गली नंबर 3", False), ("80 feet road", False), ("Road No. 3, Banjara Hills", False),
+])
+def test_m04_which_numbers_are_a_house_number(line1, expected):
+    assert machine.has_house_number(line1) is expected
+
+
+async def test_m04_an_address_without_a_house_number_is_never_read_back(session):
+    first = "Gandhi Nagar, near temple, 560038"
+    # Landmark, pincode and street are kept; only the number is asked for.
+    for number, answer in enumerate(["12", "Flat 12", "house number 12"]):
+        chat = await open_chat(session, f"M04-{number}", reason="ADDRESS_ISSUE")
+        assert await chat.say(first) == chat.said("ask_line1")
+        assert await chat.say(answer) == chat.said(
+            "confirm_address", line1=f"{answer}, Gandhi Nagar", landmark="temple", pincode="560038")
+        await chat.say("yes")
+        assert chat.tms.writes == [("address", {"line1": f"{answer}, Gandhi Nagar", "landmark": "temple", "pincode": "560038"})]
+
+    # No number at all: a person takes over, we do not ask for ever.
+    for number, answer in enumerate(["no", "there is no house number", "Gandhi Nagar only"]):
+        chat = await open_chat(session, f"M04-NONE{number}", reason="ADDRESS_ISSUE")
+        await chat.say(first)
+        assert await chat.say(answer) == chat.said("handed_to_ops"), answer
+        assert chat.tms.calls == []
+
+    # A building with a name can be found without a number.
+    chat = await open_chat(session, "M04-VILLA", reason="ADDRESS_ISSUE")
+    await chat.say(first)
+    assert await chat.say("Shanti Villa, there is no number") == chat.said(
+        "confirm_address", line1="Shanti Villa, Gandhi Nagar", landmark="temple", pincode="560038")
+
+
+async def test_l01_a_question_without_a_question_mark_is_not_a_yes(session):
+    for number, message in enumerate(["is it ok", "ok is this correct", "is that right"]):
+        chat = await at_read_back(session, f"L01-{number}", "cancel the order")
+        await assert_asked_again(chat, message)
+
+
+async def test_l04_unclear_answers_at_the_read_back_go_to_a_person_after_three(session):
+    chat = await at_read_back(session, "L04", "cancel the order")
+    assert await chat.say("hmm") == chat.said("confirm_rto")
+    assert await chat.say("asdf") == chat.said("confirm_rto")
+    assert await chat.say("blah blah") == chat.said("handed_to_ops")
+    assert (chat.state, chat.tms.calls) == ("handed_to_ops", [])
+
+
+async def test_l05_no_payment_link_in_the_answer_is_said_honestly(session):
+    chat = await at_read_back(session, "L05", "pay online")
+
+    async def write_without_link(awb, action, payload, idempotency_key):
+        return {"awb": awb, "status": "OK", "payment_link": None}
+    chat.tms.write = write_without_link
+    assert await chat.say("yes") == chat.said("done_prepaid_no_link", contact=config.OPS_CONTACT)
+    assert (chat.state, chat.conversation.outcome) == ("closed", "prepaid")
+
+
+async def test_l06_a_model_call_without_an_answer_is_recorded(session, monkeypatch):
+    async def no_answer(text, known_pii, today):
+        return None
+    monkeypatch.setattr(machine.llm, "parse_message", no_answer)
+    chat = await open_chat(session, "L06")
+    for attempted in (False, True):
+        monkeypatch.setattr(machine.llm, "call_was_attempted", lambda: attempted)
+        await chat.say("hmm")
+        events = await session.scalars(select(TimelineEvent).where(TimelineEvent.type == "llm_fallback_failed"))
+        assert [event.detail for event in events] == ([{}] if attempted else [])
+
+
+async def test_l09_messages_at_the_same_moment_are_handled_one_after_the_other(session, session_factory):
+    chat = await at_read_back(session, "L09", "tomorrow morning")
+    writing = asyncio.Event()
+    real_write = chat.tms.write
+
+    async def slow_write(awb, action, payload, idempotency_key):
+        writing.set()
+        await asyncio.sleep(0.1)
+        return await real_write(awb, action, payload, idempotency_key)
+    chat.tms.write = slow_write
+
+    async def request(text):
+        async with session_factory() as own:        # each web request has its own session
+            conversation = await own.get(Conversation, chat.conversation.id)
+            shipment = await own.get(Shipment, "L09")
+            replies = await machine.handle_customer_message(own, conversation, shipment, text, chat.tms, today=WEDNESDAY)
+            return [reply.text for reply in replies]
+
+    first = asyncio.create_task(request("yes"))
+    await writing.wait()
+    # Sent during the write: a second yes writes nothing, and STOP still counts.
+    second, stop = await asyncio.gather(request("yes"), request("STOP"))
+    assert await first == chat.said("done_reattempt", day=chat.day(date(2026, 12, 24)), slot="morning")
+    assert second == []
+    assert stop == chat.said("opt_out_confirmed")
+    assert chat.tms.calls == ["reattempt", "opt-out"]
+    await session.refresh(chat.conversation)
+    assert (chat.conversation.opted_out, chat.conversation.outcome) == (True, "reattempt")
+    assert chat.conversation.id not in machine._turn_locks     # nothing is kept afterwards
+
+
+async def test_pending_write_and_the_time_of_the_failed_attempt(session):
+    chat = await at_read_back(session, "PENDING", "tomorrow morning")
+    payload = {"date": "2026-12-24", "slot": "morning", "note": "Rescheduled by the customer on chat"}
+    # The original payload also after the date has passed: it is part of the key.
+    for today in (WEDNESDAY, date(2027, 1, 5)):
+        assert machine.pending_write(chat.conversation, today) == ("reattempt", payload)
+    chat.conversation.pending = {"intent": "reattempt", "slot": "morning"}
+    assert machine.pending_write(chat.conversation, WEDNESDAY) is None
+
+    ndr = {"awb": "PENDING", "reason_code": "ADDRESS_ISSUE"}
+    for value, expected in [("2026-12-19T17:52:16.742Z", datetime(2026, 12, 19, 17, 52, 16, 742000, timezone.utc)),
+                            ("not a time", None), (None, None), (5, None)]:
+        await machine.start_conversation(session, {**ndr, "attempted_at": value}, "test-key")
+        assert chat.shipment.attempted_at == expected

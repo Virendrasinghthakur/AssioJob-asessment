@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import unicodedata
+from contextvars import ContextVar
 from datetime import date, timedelta
 
 from google import genai
@@ -140,6 +141,18 @@ RESPONSE_SCHEMA = {
     },
     "required": ["intent", "day_offset", "slot", "line1", "landmark", "pincode"],
 }
+
+# Did the last parse_message() of this request really call the model? A
+# ContextVar has its own value in every request, so two customers writing at
+# the same time do not see each other's answer.
+_call_attempted: ContextVar[bool] = ContextVar("llm_call_attempted", default=False)
+
+
+def call_was_attempted() -> bool:
+    """True if the last parse_message() reached the model, whatever came back.
+    The state machine uses it to count calls that gave no usable answer."""
+    return _call_attempted.get()
+
 
 _client = None      # created on first use, then reused for every call
 
@@ -354,6 +367,7 @@ def reads_like_an_instruction(text: str) -> bool:
 
 async def parse_message(text: str, known_pii: dict, today: date) -> Parsed | None:
     """Ask the LLM what the customer meant. None means "no answer". Never raises."""
+    _call_attempted.set(False)
     if not config.GOOGLE_API_KEY:
         return None
 
@@ -369,6 +383,7 @@ async def parse_message(text: str, known_pii: dict, today: date) -> Parsed | Non
         if pii.still_looks_personal(masked_text):
             return None
 
+        _call_attempted.set(True)
         # wait_for stops waiting after TIMEOUT_SECONDS and cancels the call.
         raw_answer = await asyncio.wait_for(
             _call_model(_build_prompt(today), masked_text), TIMEOUT_SECONDS

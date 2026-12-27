@@ -360,6 +360,17 @@ TEMPLATES = {
         "ta": "முடிந்தது. பணம் செலுத்தியதும் உங்கள் ஆர்டரை டெலிவரி செய்வோம். நன்றி. "
         "இந்த லிங்கில் பணம் செலுத்துங்கள்: {link}",
     },
+    # The TMS made the switch but gave us no link to show.
+    "done_prepaid_no_link": {
+        "en": "Done. Your order is changed to online payment. We cannot show the payment link here "
+        "right now. Please contact us to get it: {contact}",
+        "hinglish": "Ho gaya. Aapka order online payment par badal diya hai. Payment link abhi yahan "
+        "nahi dikha sakte. Link ke liye humse sampark kijiye: {contact}",
+        "hi": "हो गया। आपका ऑर्डर ऑनलाइन भुगतान पर बदल दिया गया है। भुगतान का लिंक हम अभी यहाँ "
+        "नहीं दिखा सकते। लिंक के लिए कृपया हमसे संपर्क करें: {contact}",
+        "ta": "முடிந்தது. உங்கள் ஆர்டர் ஆன்லைன் பேமெண்ட்டுக்கு மாற்றப்பட்டது. பேமெண்ட் லிங்க்கை இப்போது "
+        "இங்கே காட்ட முடியவில்லை. லிங்க் பெற எங்களைத் தொடர்பு கொள்ளுங்கள்: {contact}",
+    },
     "done_rto": {
         "en": "Done. The delivery is cancelled and the parcel will go back to the seller. "
         "Thank you.",

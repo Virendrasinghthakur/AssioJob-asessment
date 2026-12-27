@@ -22,11 +22,13 @@ Starting again closes the open one with the outcome "superseded".
 
 Each brand can have a row in `brand_config` (see BrandSettings below).
 """
+import asyncio
 import logging
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from weakref import WeakValueDictionary
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -75,7 +77,9 @@ async def load_brand_settings(session: AsyncSession, brand: str | None) -> Brand
     languages = tuple(lang for lang in (row.languages or []) if lang in templates.LANGUAGES)
     return BrandSettings(
         tone=row.tone or "friendly",
-        allowed_actions=tuple(action for action in (row.allowed_actions or []) if action in ACTIONS),
+        # An empty list would switch every fix off, so it means "nothing chosen": all of them.
+        # (The console refuses to save one; this covers a row stored before that.)
+        allowed_actions=tuple(action for action in (row.allowed_actions or []) if action in ACTIONS) or ACTIONS,
         # A row with no usable language would leave us unable to speak at all.
         languages=languages or templates.LANGUAGES,
     )
@@ -119,6 +123,7 @@ async def start_conversation(session: AsyncSession, ndr: dict, tms_api_key: str)
     shipment.city = address.get("city")
     shipment.pincode = address.get("pincode")
     shipment.language_hint = customer.get("preferred_language")
+    shipment.attempted_at = _parse_time(ndr.get("attempted_at"))
     shipment.tms_api_key = tms_api_key
     await session.flush()       # the shipment row must exist before the conversation points at it
 
@@ -142,6 +147,16 @@ async def start_conversation(session: AsyncSession, ndr: dict, tms_api_key: str)
     opening = _say(session, conversation, f"opening_{reason}", **_customer_values(shipment, settings))
     await session.commit()
     return conversation, [opening]
+
+
+def _parse_time(value) -> datetime | None:
+    """"2026-12-19T17:52:16.742Z" -> datetime. Missing or malformed -> None:
+    a bad time must not stop us from contacting the customer."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 async def _open_conversations(session: AsyncSession, awb: str, tms_api_key: str) -> list[Conversation]:
@@ -201,8 +216,30 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
     """Act on one customer message and return the agent's replies (possibly none).
 
     Returns only after any TMS write has finished.
+
+    Messages of one conversation are handled one after the other: two at the
+    same moment could both see "waiting for a yes" and write two different
+    outcomes. A STOP that arrives during a write waits for it to finish and
+    then opts the customer out.
     """
-    today = today or dates.today_ist()
+    lock = _turn_locks.setdefault(conversation.id, asyncio.Lock())
+    async with lock:
+        # The turn before this one may have changed the conversation. Refresh
+        # reads the row again and drops unsaved changes, so the caller's go first.
+        await session.flush()
+        await session.refresh(conversation)
+        return await _handle_turn(session, conversation, shipment, text, client, today or dates.today_ist())
+
+
+# One lock per conversation that has a message in progress. The dictionary is
+# "weak": an entry disappears by itself when no request uses the lock any more,
+# so it does not grow. It protects one process, which is how we deploy.
+_turn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def _handle_turn(session: AsyncSession, conversation: Conversation, shipment: Shipment,
+                       text: str, client: TMSClient, today: date) -> list[Message]:
+    """One customer message, with the conversation to ourselves."""
 
     # An opted-out customer is never messaged again, whatever they send.
     if conversation.opted_out:
@@ -221,7 +258,7 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
     # 2. STOP comes before everything else, even during a human takeover,
     #    and whatever the brand's settings say.
     if rules.is_stop(text):
-        replies = await _opt_out(session, conversation, client)
+        replies = await _opt_out(session, conversation, shipment, client)
         await session.commit()
         return replies
 
@@ -255,6 +292,8 @@ async def handle_customer_message(session: AsyncSession, conversation: Conversat
             # code above did not accept, we ask the customer again.
             if parsed.intent == "confirm":
                 parsed = Parsed()
+        elif llm.call_was_attempted():
+            _event(session, conversation.awb, "llm_fallback_failed", {})     # the call still cost money
 
     # 4. Decide.
     if conversation.state == "closed":
@@ -323,9 +362,12 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, said_ye
 
     # We asked for a landmark or a house number. Short free text is the answer,
     # even when the parser sees a slot or day word in it ("Shanivar Wada").
+    if asking == "line1" and _says_no_house_number(text, intent):
+        # "Shanti Villa, koi number nahi hai": keep the part that is a name.
+        named = [part.strip(" .") for part in text.split(",") if not _has_word(_answer_words(part), NO_WORDS)]
+        answer = Parsed(intent="address_update", line1=", ".join(part for part in named if part) or None)
+        return await _collect_address(session, conversation, pending, answer, client)
     if asking in ("landmark", "line1"):
-        if intent == "deny":                # only the house number gets here: we cannot do without it
-            return [_say(session, conversation, "ask_line1")]
         if intent in ("unclear", "off_topic") or _looks_like_a_place_name(text, parsed):
             answer = Parsed(intent="address_update")
             if asking == "landmark":
@@ -337,6 +379,16 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, said_ye
     # The brand has switched this action off: say so, collect nothing, stay open.
     if intent in ACTIONS and intent not in settings.allowed_actions:
         return _side_reply(session, conversation, shipment, "action_not_available", today)
+
+    # At the return read-back the customer asks for the parcel after all: "no
+    # wait, please deliver it", "yes send it back to me". That drops the return.
+    # "Yes, deliver it" says two opposite things, so there we ask again (below).
+    if at_read_back and pending.get("intent") == "rto":
+        wants_it_back = bool(BACK_TO_ME.search(text))
+        if wants_it_back or (intent == "reattempt" and not _starts_with_yes(_answer_words(text))):
+            pending = {}
+            at_read_back = False
+            intent = "reattempt"            # the rules read "send it back" as a return
 
     if intent == "reattempt":
         names_no_time = parsed.day_offset is None and parsed.slot is None
@@ -366,15 +418,15 @@ async def _decide(session, conversation, shipment, text, parsed: Parsed, said_ye
         conversation.state = "awaiting_confirmation"
         return [_ask_confirmation(session, conversation, shipment, today)]
 
-    # Not understood, or a yes that was not clear enough ("ok wait"): at the
-    # read-back we ask for the yes again. Asking twice is cheap, a wrong write is not.
-    if at_read_back:
-        return [_ask_confirmation(session, conversation, shipment, today)]
-
+    # Not understood, or a yes that was not clear enough ("ok wait"). At the
+    # read-back we ask for the yes again: asking twice is cheap, a wrong write
+    # is not. After a few such messages in a row a person takes over.
     pending["unclear_count"] = pending.get("unclear_count", 0) + 1
     _set_pending(conversation, pending)
     if pending["unclear_count"] >= MAX_UNCLEAR_IN_A_ROW:
         return [hand_to_ops(session, conversation, reason="not_understood")]
+    if at_read_back:
+        return [_ask_confirmation(session, conversation, shipment, today)]
     return [_say(session, conversation, "clarify")]
 
 
@@ -584,9 +636,14 @@ def _is_yes(text: str, by_rules: Parsed, pending: dict, today: date) -> bool:
 
     Code only: `by_rules` is what rules.py read, never the LLM's answer.
     """
-    if "?" in text:
+    if "?" in text or QUESTION_WITHOUT_MARK.search(_fold(text)):
         return False                        # a question is not an answer
     words = _answer_words(text)
+
+    # "Yes send it back to me", "yes cancel, no wait, deliver it": the customer
+    # wants the parcel, so this never confirms a return.
+    if pending.get("intent") == "rto" and (BACK_TO_ME.search(text) or _also_asks_for_delivery(text)):
+        return False
 
     # Shape 1: a plain yes, and the rules found nothing else in it.
     if _is_plain_yes(text, words):
@@ -620,6 +677,29 @@ def _is_yes(text: str, by_rules: Parsed, pending: dict, today: date) -> bool:
     if by_rules.intent == "confirm" and waiting == "prepaid":
         return _has_word(words, LINK_WORDS)
     return False
+
+
+# "is it ok", "ok is this correct": a question typed without its "?". Not "do
+# it" (an order) and not "yes this is it".
+QUESTION_WITHOUT_MARK = re.compile(
+    r"^(?:(?:ok|okay|yes|so|sir|haan)[\s,.]+)*(?:is|are|was|can|could|will|would|shall|should|does|did)\s+"
+    r"(?:it|this|that|these|everything|all|my|the|you|i|we)\b")
+# The parcel should come back TO the customer, not to the seller.
+BACK_TO_ME = re.compile(r"\bback\s+to\s+(?:me|us|my\s+(?:home|house|place|address|flat))\b", re.IGNORECASE)
+
+
+def _also_asks_for_delivery(text: str) -> bool:
+    """Is there a request for the parcel next to the refusal words?"""
+    return rules._asks_for_delivery(rules._without_refusals(_fold(text)))
+
+
+def _says_no_house_number(text: str, intent: str) -> bool:
+    """Is this the answer "I have no house number"? A message with a digit in it
+    gives one ("no, it is 12"), and a refusal of the parcel is something else."""
+    if intent == "deny":
+        return True
+    return (intent in ("unclear", "address_update", "off_topic") and not re.search(r"\d", text)
+            and _has_word(_answer_words(text), NO_WORDS))
 
 
 def _says_no_landmark(text: str, intent: str) -> bool:
@@ -708,11 +788,54 @@ def _closest_valid_day(day: date, today: date) -> date | None:
 # pending["landmark"] is missing until the customer has answered; an empty
 # string means "asked, and the customer has none".
 
+# The client asks for a house, flat, plot or building number. Numbers that
+# belong to a street or an area do not count: "2nd cross", "Sector 21", "gali
+# no 3", "80 feet road". Every other number does ("Flat 12", "B-204", "MG Road
+# 45"): we would rather accept too much than ask again without need.
+STREET_NUMBER = re.compile(
+    r"\d+\s*(?:st|nd|rd|th)\b|\d+\s*(?:feet|foot|ft)\b"
+    r"|\b(?:sector|phase|lane|gali|galli|cross|ward|stage|nh|highway)\s*(?:no\.?|number)?\s*[:#-]?\s*\d+"
+    r"|\b(?:road|street|main)\s+(?:no\.?|number)\s*[:#-]?\s*\d+"
+    r"|(?:गली|सेक्टर|वार्ड)\s*(?:नंबर|नं\.?)?\s*[:-]?\s*\d+|(?:செக்டர்|வார்டு)\s*(?:எண்)?\s*[:-]?\s*\d+")
+# A building with a name can be found without a number: "Shanti Villa".
+NAMED_BUILDING = re.compile(
+    r"\b(?:villas?|niwas|nivas|bhavan|bhawan|building|apartments?|residency|heights|kothi|haveli|mansion|palace"
+    r"|towers?|complex|society|cottage|sadan|kunj|nilayam|illam|manzil)\b"
+    r"|निवास|भवन|विला|कोठी|सदन|हवेली|बिल्डिंग|अपार्टमेंट|இல்லம்|பவனம்|வில்லா|அபார்ட்மெண்ட்|பில்டிங்")
+MAX_ANSWERS_WITHOUT_NUMBER = 2
+
+
+def has_house_number(line1: str) -> bool:
+    return bool(re.search(r"\d", STREET_NUMBER.sub(" ", _fold(line1))))
+
+
+def _take_line1(pending: dict, parsed: Parsed) -> None:
+    """Store the house number and street from this message in `pending`.
+
+    A street without a house number ("Gandhi Nagar") is kept apart as "street"
+    until the number comes, and then the two are joined: "12, Gandhi Nagar".
+    "no_number_count" counts the answers that gave no number.
+    """
+    if parsed.line1:
+        street = pending.pop("street", "")
+        line1 = parsed.line1
+        if street and not _address_words(street) <= _address_words(line1):
+            line1 = f"{line1}, {street}"
+        if has_house_number(line1):
+            pending["line1"] = line1
+            pending.pop("no_number_count", None)
+            return
+        pending.pop("line1", None)
+        pending["street"] = line1
+    elif pending.get("asking") != "line1" or parsed.landmark or parsed.pincode:
+        return                              # nothing was said about the house number
+    pending["no_number_count"] = pending.get("no_number_count", 0) + 1
+
+
 async def _collect_address(session, conversation, pending: dict, parsed: Parsed, client: TMSClient) -> list[Message]:
     if pending.get("intent") != "address_update":
         pending = {"intent": "address_update"}
-    if parsed.line1:
-        pending["line1"] = parsed.line1
+    _take_line1(pending, parsed)
     if parsed.landmark:
         pending["landmark"] = parsed.landmark
     conversation.state = "collecting"
@@ -728,6 +851,14 @@ async def _collect_address(session, conversation, pending: dict, parsed: Parsed,
             return [_say(session, conversation, problem, pincode=parsed.pincode)]
         pending["pincode"] = parsed.pincode
 
+    if not pending.get("line1") and pending.get("no_number_count", 0) >= MAX_ANSWERS_WITHOUT_NUMBER:
+        # Asked, and there is no house number. A named building can be found
+        # without one; anything else needs a person, or we would ask for ever.
+        if not NAMED_BUILDING.search(_fold(pending.get("street", ""))):
+            _set_pending(conversation, pending)
+            return [hand_to_ops(session, conversation, reason="no_house_number")]
+        pending["line1"] = pending.pop("street")
+
     missing = []
     if not pending.get("line1"):
         missing.append("line1")
@@ -742,7 +873,7 @@ async def _collect_address(session, conversation, pending: dict, parsed: Parsed,
         conversation.state = "awaiting_confirmation"
         return [_read_address_back(session, conversation, pending)]
 
-    if len(missing) == 3:
+    if len(missing) == 3 and not pending.get("street"):
         pending.pop("asking", None)
         _set_pending(conversation, pending)
         return [_say(session, conversation, "ask_address")]
@@ -804,6 +935,59 @@ def _read_address_back(session, conversation, pending: dict) -> Message:
                 landmark=pending["landmark"], pincode=pending["pincode"])
 
 
+def pending_write(conversation, today: date) -> tuple[str, dict] | None:
+    """The (action, payload) that the outcome waiting in `pending` sends to the
+    TMS, or None if nothing complete is waiting.
+
+    Also used by the job that finishes an interrupted write. The payload is part
+    of the idempotency key, so it is built from `pending` alone: the retry gets
+    the same key as the first try. That is why `today` changes nothing here: a
+    date that has passed since is still returned as it was sent.
+    """
+    pending = conversation.pending or {}
+    intent = pending.get("intent")
+    if intent == "reattempt" and pending.get("date") and pending.get("slot"):
+        return "reattempt", {"date": pending["date"], "slot": pending["slot"],
+                             "note": "Rescheduled by the customer on chat"}
+    if intent == "address_update" and pending.get("line1") and pending.get("pincode"):
+        payload = {"line1": pending["line1"], "pincode": pending["pincode"]}
+        if pending.get("landmark"):         # no landmark: the field is left out, the TMS stores null
+            payload["landmark"] = pending["landmark"]
+        return "address", payload
+    if intent == "prepaid":
+        return "payment-mode", {"mode": "prepaid"}
+    if intent == "rto":
+        return "rto", {"reason": "Customer confirmed the return on chat"}
+    return None
+
+
+def finish_interrupted_write(session, conversation, shipment, response: dict, today: date) -> list[Message]:
+    """The TMS has applied the pending outcome: close with it and tell the customer.
+
+    `response` is the TMS answer (it holds the payment link). Used after every
+    successful write, and by the job that finishes an interrupted one. The
+    caller commits.
+    """
+    pending = dict(conversation.pending or {})      # _close empties it
+    intent = pending["intent"]
+    _close(session, conversation, intent)
+    if intent == "reattempt":
+        return [_say(session, conversation, "done_reattempt", **_reattempt_values(conversation, pending, today))]
+    if intent == "address_update":
+        shipment.address_line1 = pending["line1"]
+        shipment.landmark = pending.get("landmark") or None
+        shipment.pincode = pending["pincode"]
+        return [_say(session, conversation, "done_address")]
+    if intent == "prepaid":
+        link = ((response or {}).get("payment_link") or "").strip()
+        if not link:
+            # Never "pay using this link:" with nothing after it.
+            _event(session, conversation.awb, "payment_link_missing", {})
+            return [_say(session, conversation, "done_prepaid_no_link", contact=config.OPS_CONTACT)]
+        return [_say(session, conversation, "done_prepaid", link=link)]
+    return [_say(session, conversation, "done_rto")]
+
+
 async def _write_outcome(session, conversation, shipment, pending: dict, client, today) -> list[Message]:
     """The customer said yes. Write the outcome to the TMS and close."""
     intent = pending.get("intent")
@@ -813,20 +997,12 @@ async def _write_outcome(session, conversation, shipment, pending: dict, client,
         if not dates.is_valid_reattempt_date(day, today):
             # The day rolled over while we waited for the yes: collect it again.
             return _collect_reattempt(session, conversation, pending, Parsed(intent="reattempt"), today)
-        action = "reattempt"
-        payload = {"date": pending["date"], "slot": pending["slot"], "note": "Rescheduled by the customer on chat"}
-    elif intent == "address_update":
-        action = "address"
-        payload = {"line1": pending["line1"], "pincode": pending["pincode"]}
-        if pending["landmark"]:             # no landmark: the field is left out, the TMS stores null
-            payload["landmark"] = pending["landmark"]
-    elif intent == "prepaid":
-        action, payload = "payment-mode", {"mode": "prepaid"}
-    elif intent == "rto":
-        action, payload = "rto", {"reason": "Customer confirmed the return on chat"}
-    else:
+
+    write = pending_write(conversation, today)
+    if write is None:
         conversation.state = "collecting"
         return [_say(session, conversation, "clarify")]
+    action, payload = write
 
     # The desk may have taken over while this message was being worked on (the
     # check at the start of the request can be seconds old). Read the flag
@@ -849,18 +1025,7 @@ async def _write_outcome(session, conversation, shipment, pending: dict, client,
         return await _write_crashed(session, conversation, shipment, error)
 
     if result.ok:
-        _close(session, conversation, intent)
-        if intent == "reattempt":
-            return [_say(session, conversation, "done_reattempt", **_reattempt_values(conversation, pending, today))]
-        if intent == "address_update":
-            shipment.address_line1 = pending["line1"]
-            shipment.landmark = pending["landmark"] or None
-            shipment.pincode = pending["pincode"]
-            return [_say(session, conversation, "done_address")]
-        if intent == "prepaid":
-            link = (result.response or {}).get("payment_link") or ""
-            return [_say(session, conversation, "done_prepaid", link=link)]
-        return [_say(session, conversation, "done_rto")]
+        return finish_interrupted_write(session, conversation, shipment, result.response or {}, today)
 
     # The write failed. What we do depends on why.
     if result.error_code == "OPTED_OUT":
@@ -911,13 +1076,26 @@ async def _write_crashed(session, conversation, shipment, error: Exception) -> l
 # Opt-out, close, hand-over, reminder
 # ---------------------------------------------------------------------------
 
-async def _opt_out(session, conversation, client) -> list[Message]:
-    """STOP: no confirmation question. Tell the TMS, confirm once, never message again."""
-    await execute_write(session, client, conversation.awb, "opt-out", {}, scope=conversation.id)
-    # Even if the TMS write failed, we honour the opt-out on our side. The failed
-    # row stays in tms_writes so it can be retried.
+async def _opt_out(session, conversation, shipment, client) -> list[Message]:
+    """STOP: no confirmation question. Confirm once, tell the TMS, never message again.
+
+    Our own opt-out is saved BEFORE the TMS is called. Whatever happens during
+    that call (an error, a cancelled request, a restart), the customer stays
+    opted out here and gets no reminder. A background job sends an opt-out
+    again when it did not reach the TMS.
+    """
     confirmation = _say(session, conversation, "opt_out_confirmed")
     _mark_opted_out(conversation)
+    await session.commit()
+    try:
+        await execute_write(session, client, conversation.awb, "opt-out", {}, scope=conversation.id)
+    except Exception as error:
+        # Only the type of the error is logged: its text can hold customer data.
+        log.error("Unexpected %s during the opt-out write; the customer is opted out on our side", type(error).__name__)
+        # A rollback forgets the loaded rows, and the caller still needs these.
+        await session.rollback()
+        for row in (conversation, shipment, confirmation):
+            await session.refresh(row)
     return [confirmation]
 
 
