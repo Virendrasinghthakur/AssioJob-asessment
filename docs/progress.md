@@ -1,6 +1,6 @@
 # Progress and handoff
 
-Last updated: Sat 26 Dec 2026. Deadline: Sun 27 Dec 2026, 11:59 PM IST.
+Last updated: Sun 27 Dec 2026, evening. Deadline: Sun 27 Dec 2026, 11:59 PM IST.
 
 Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief), `docs/plan.md`
 (phases and decisions), `docs/contracts.md` (module interfaces and the HTTP API) and `docs/tms-notes.md`
@@ -13,13 +13,15 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 1. TMS client, limiter, idempotent write-back | Done. Idempotency key now includes the conversation id |
 | 2. Agent core: dates, language, rules, templates, state machine, guard, PII | Done. Parser hardening finished |
 | 3. Eval hooks and sample harness | Done. 300/300 outcomes; Hinglish replies 82/84 in the right language |
-| 4. First deploy | **Not started.** Needs the owner (public GitHub repo, Render) |
+| 4. First deploy | **Not started.** The repo is public on GitHub; Render needs the owner |
 | 5. Poller, reminder, hand-over, webhook | Done, run in a real server process |
 | 6. Frontend and its APIs | Done, run against the real backend and the real TMS sandbox |
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Test suite: 2,216 tests, all passed on Sun 27 Dec against a local Postgres (about three and a half minutes). Samples: 300/300.
+Test suite: 2,337 tests, all passed on Sun 27 Dec against a local Postgres (about two and a half minutes). Samples: 300/300.
+Our own evaluation (`eval/run_regression.py`): 261/294. The 33 failures are parser misreads in `agent/rules.py`, not
+fixed yet, so the evaluation step in GitHub Actions is red.
 
 ## Done on 25 and 26 Dec
 
@@ -58,15 +60,15 @@ Test suite: 2,216 tests, all passed on Sun 27 Dec against a local Postgres (abou
 
 ## Next steps, in order
 
-1. Deploy (phase 4). Needs from the owner: a public GitHub repo with this code pushed, and a Render
-   account connected to it. `render.yaml` is a blueprint for both services (untested). Region Ohio, next
+0. Fix the parser misreads in `agent/rules.py` (run `eval/run_regression.py` for the list), with tests.
+1. Deploy (phase 4). Needs from the owner: a Render account connected to the GitHub repo. `render.yaml` is a blueprint for both services (untested). Region Ohio, next
    to Neon. Env vars to set on Render: `DATABASE_URL`, `TMS_API_KEY`, `GOOGLE_API_KEY`, `FRONTEND_ORIGIN`,
    `EVAL_HOOKS_ENABLED=true` (without it the graders' hooks return 404; the blueprint sets it, a service
    created by hand does not), and `VITE_API_BASE` on the static site. The API logs a `configuration:`
    warning at start-up if `DATABASE_URL`, `EVAL_HOOKS_ENABLED` or `TMS_API_KEY` is missing: read the first
    log lines after the deploy. Add an uptime pinger on `/health`.
 2. After deploy:
-   - Register the webhook: `POST /v1/webhooks {"url": "https://<api>/api/webhook/ndr"}`, create a test NDR,
+   - Register the webhook: `POST /v1/webhooks {"url": "https://<api>/api/webhook/ndr?token=<WEBHOOK_SECRET>"}`, create a test NDR,
      and read the logs for "ndr webhook received, top-level keys" to learn the real payload shape.
    - Play all nine outcomes in four languages through the two eval hooks on the live URL.
    - Put the live URL in the README.
@@ -80,8 +82,7 @@ Test suite: 2,216 tests, all passed on Sun 27 Dec against a local Postgres (abou
   suggests AWBs are derived from the tenant id, but that is not proven.
 - The poller skips an AWB that already has a conversation under any TMS key.
 - Two start calls at the same moment for one AWB can still leave two conversations (no unique index).
-- A failed opt-out write is never retried. An opted-out shipment still gets an opening if started again.
-- No database statement timeout: when the network drops, requests hang for a minute and return 500.
+- An opted-out shipment still gets an opening if started again.
 - Locally every request is slow (3 to 8 s reads, up to 26 s for a confirming yes) because Neon is far away.
 
 ## Running tests fast
@@ -126,7 +127,7 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 - Console has no login (decision 6). Consequence, stated in the README: the console API lists conversation
   ids, so anyone who can reach it can post as a customer and cause a real TMS write. Not changed, because the
   graders must use the console without credentials.
-- Webhook has no authentication; it takes only the AWB from the request and reads the event from the TMS.
+- The webhook is protected by a secret in its address (`WEBHOOK_SECRET`) and 10 lookups a minute; the TMS signs nothing.
 - One conversation per AWB is guaranteed only within one process (no unique index). Fine on one Render instance.
 - PII and the LLM: known values, phones, emails and numbers of 5+ digits are masked, and messages with
   address words are never sent. A bare locality name with no address word could still reach the LLM.
@@ -149,7 +150,7 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 - `backend/app/jobs.py` (poller, reminder, hand-over, scheduler), `events.py` (pub/sub for SSE),
   `models.py`, `db.py`, `config.py`, `main.py`.
 - `frontend/src/`: `pages/CustomerChat.tsx`, `pages/OpsConsole.tsx`, `pages/BrandSettings.tsx`, `api.ts`, `mock.ts` (mock mode).
-- `eval/run_samples.py`: the 300-sample harness.
+- `eval/run_samples.py`: the 300-sample harness. `eval/run_regression.py`: our own conversations and failure scenarios.
 
 ## Working rules agreed with the owner
 

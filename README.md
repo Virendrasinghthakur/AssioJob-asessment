@@ -215,7 +215,18 @@ The second harness, `eval/run_regression.py`, is our own and stricter: 265 conve
 29 failure scenarios (TMS errors, lost answers, a STOP during an outage, two messages at once). It goes through
 the HTTP eval hooks and the real TMS client, and judges a case by what the TMS applied, not by the reply.
 
-<!-- evaluation results: updated after each full run -->
+**Result on 27 Dec 2026: 261 of 294 pass (88.8%).** The LLM was off and the TMS was a local fake.
+
+| Measure | Result |
+|---|---|
+| Conversations | 232/265 |
+| Failure scenarios | 29/29 |
+| Writes made without the customer's yes (apart from STOP) | 0 of 160 |
+| Writes with a wrong action or wrong details | 23 of 160 |
+| Time per turn | mean 172 ms, 95th percentile 372 ms |
+
+The 33 failures are all misreads in the rule parser, listed under [Known gaps](#known-gaps). The evaluation step in
+GitHub Actions stays red until they are fixed.
 
 Both harnesses refuse a database that is not on this machine and keep the LLM off, unless told otherwise.
 GitHub Actions runs the backend tests, the migration on an empty database, this evaluation and the frontend
@@ -261,6 +272,11 @@ After the first deploy, register the webhook:
 
 ## Known gaps
 
+- The rule parser misreads some phrases. A wrong read-back can become a wrong write if the customer answers yes:
+  - Refusing cash and offering to pay online in one message ("I don't want COD, I will pay by UPI") is read as a return.
+  - "ruko" (wait) on its own, and some addresses that contain "stop" as a place, are read as an opt-out.
+  - Mild swearing together with a request closes the chat.
+  - Some lead-in words ("Correct one is", "Naya address") stay in the first address line.
 - The console and its API have no authentication. Phone numbers are masked on screen; addresses are shown.
   A conversation id is the customer's only "login" to the chat, and the console API lists those ids.
   So anyone who can reach the console API can read an id and then post as that customer, which can
