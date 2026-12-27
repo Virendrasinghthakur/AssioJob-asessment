@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { eventsUrl, getChat, sendChatMessage, type ChatView, type Message } from "../api";
+import { ApiError, eventsUrl, getChat, sendChatMessage, type ChatView, type Message } from "../api";
 import { useEventSource } from "../useEventSource";
 import { MessageBubble } from "../components/MessageBubble";
 import { mergeMessages, newPending, withPending, type PendingMessage } from "../messageOrder";
 import { PanelStatus } from "../components/PanelStatus";
+
+/** The server's limit for one message (MAX_TEXT_LENGTH in backend/app/api/chat.py). */
+const MAX_MESSAGE_LENGTH = 2000;
 
 export default function CustomerChat() {
   const { conversationId = "" } = useParams();
@@ -29,11 +32,18 @@ export default function CustomerChat() {
   };
 
   // Messages from the support team and the reminder arrive on the event stream.
-  useEventSource<Message>(eventsUrl(`/api/chat/${conversationId}/events`), "message", (message) => {
-    addMessages([message]);
-    // A new message can also mean a new state (closed, opted out), so reload it.
-    queryClient.invalidateQueries({ queryKey: chatKey });
-  });
+  useEventSource<Message>(
+    eventsUrl(`/api/chat/${conversationId}/events`),
+    "message",
+    (message) => {
+      addMessages([message]);
+      // A new message can also mean a new state (closed, opted out), so reload it.
+      queryClient.invalidateQueries({ queryKey: chatKey });
+    },
+    // The stream has just opened or reopened. The server does not replay what was sent
+    // while it was down, so reload the chat to pick up any message that was missed.
+    () => queryClient.invalidateQueries({ queryKey: chatKey }),
+  );
 
   // The customer's own messages are shown at once, in their final place, until the server's
   // copy arrives (see messageOrder.ts). A list, because a quick second message can be sent
@@ -90,6 +100,11 @@ export default function CustomerChat() {
   const agentAnswers = state === "opened" || state === "collecting" || state === "awaiting_confirmation";
   const quickReplies = send.isPending ? [] : (chat.data?.quick_replies ?? []);
 
+  // A 422 means the server refused the text itself (too long, for example). Trying again
+  // with the same text cannot work, so show the server's reason instead of "try again".
+  let sendError = "Message not sent. Please try again.";
+  if (send.error instanceof ApiError && send.error.status === 422) sendError = `Message not sent. ${send.error.message}.`;
+
   return (
     // h-dvh follows the visible height on phones, so the input stays above the on-screen keyboard.
     <div className="mx-auto flex h-dvh max-w-md flex-col bg-[#ece5dd] shadow-lg">
@@ -144,7 +159,7 @@ export default function CustomerChat() {
       )}
 
       <form onSubmit={submit} className="bg-slate-100 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-        {send.isError && <p className="mb-1 px-2 text-xs text-rose-700">Message not sent. Please try again.</p>}
+        {send.isError && <p className="mb-1 px-2 text-xs text-rose-700">{sendError}</p>}
         <div className="flex items-center gap-2">
           <input
             aria-label="Message"
@@ -152,6 +167,7 @@ export default function CustomerChat() {
             placeholder={optedOut ? "Messaging is turned off" : "Type a message"}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            maxLength={MAX_MESSAGE_LENGTH}
             disabled={!chat.data || optedOut}
             autoComplete="off"
           />

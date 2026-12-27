@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { LANGUAGES, REASON_CODES, STATES, type ConversationList as ListData, type ConversationSummary, type ListFilters, type ListView } from "../api";
 import { humanise, languageLabel, relativeTime } from "../format";
 import { CollapseButton } from "./CollapseButton";
@@ -135,6 +136,15 @@ export function ConversationList({ query, filters, onFiltersChange, selectedId, 
   const page = filters.page ?? 1;
   const lastPage = list ? Math.max(1, Math.ceil(list.total / list.per_page)) : 1;
 
+  // Live updates can shrink the list while someone is on a late page (page 5 of what is now 3).
+  // That page is then empty, so go to the last page that still exists.
+  const pastTheEnd = list !== undefined && page > lastPage;
+  useEffect(() => {
+    if (pastTheEnd) onFiltersChange({ ...filters, page: lastPage });
+    // Deliberately not listing `filters` and `onFiltersChange`: only the page numbers decide this,
+    // and a new filter always starts on page 1, which is never past the end.
+  }, [pastTheEnd, lastPage]);
+
   if (collapsed) {
     return (
       <section className="flex items-center gap-3 rounded-lg border border-slate-200 bg-white p-2 lg:flex-col" aria-label="Conversations">
@@ -155,7 +165,8 @@ export function ConversationList({ query, filters, onFiltersChange, selectedId, 
       {/* Capped height while the panels are stacked (tablet), so the selected conversation stays within reach. */}
       <div className="no-scrollbar max-h-[26rem] min-h-48 flex-1 overflow-y-auto lg:max-h-none">
         {!list && <PanelStatus query={query} what="conversations" />}
-        {list && list.data.length === 0 && (
+        {/* Not for a page past the end (list.page is the page the server answered for): we are moving back from it. */}
+        {list && list.data.length === 0 && list.page <= lastPage && (
           <p className="p-6 text-center text-sm text-slate-500">No conversations match these filters.</p>
         )}
         {list && (

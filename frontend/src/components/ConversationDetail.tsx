@@ -199,7 +199,12 @@ function Header({ detail }: { detail: Detail }) {
 
   const toggle = useMutation({
     mutationFn: () => (conversation.human_takeover ? release(conversation.id) : takeOver(conversation.id)),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      // The answer is the conversation as it is now, so show it at once: on a slow database
+      // the reload below takes seconds, and until then the button and the reply box would be wrong.
+      queryClient.setQueryData<Detail>(["conversation", conversation.id], (current) =>
+        current && { ...current, conversation: updated },
+      );
       queryClient.invalidateQueries({ queryKey: ["conversation", conversation.id] });
       queryClient.invalidateQueries({ queryKey: ["conversations"] });
     },
@@ -268,7 +273,8 @@ export function ConversationDetail({ conversationId }: { conversationId: string 
   const detail = query.data;
   return (
     <section className={frame} aria-label="Selected conversation">
-      <Header detail={detail} />
+      {/* The key resets the header, so a takeover error from one conversation never shows on another. */}
+      <Header key={detail.conversation.id} detail={detail} />
       {/* The key resets the panel, so one customer's invite never shows under another. */}
       <InviteCustomer key={detail.conversation.id} conversation={detail.conversation} />
       {/* Chat on the left, facts on the right; stacked on narrower screens. */}

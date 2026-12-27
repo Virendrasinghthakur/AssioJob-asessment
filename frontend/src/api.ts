@@ -200,7 +200,18 @@ export interface ListFilters {
 
 // ---------- Fetch plumbing ----------
 
-export const API_BASE: string = (import.meta.env.VITE_API_BASE ?? "http://localhost:8000").replace(/\/$/, "");
+// Vite copies VITE_API_BASE into the bundle when it builds, so a build made without it would
+// call localhost from every visitor's browser and only ever show "the server is not responding".
+// Stop a production bundle at start-up instead, with the reason in the browser console.
+// (`npm run dev` is not a production build and keeps the localhost default.)
+if (import.meta.env.PROD && !import.meta.env.VITE_API_BASE) {
+  throw new Error(
+    "VITE_API_BASE was not set when this site was built. Set it to the public URL of the API " +
+      '(or to "mock" for sample data) and build the site again.',
+  );
+}
+
+export const API_BASE: string = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/$/, "");
 
 // "mock" means: no backend, serve sample data from src/mock.ts.
 export const IS_MOCK = API_BASE === "mock";

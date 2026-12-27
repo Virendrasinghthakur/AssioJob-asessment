@@ -72,13 +72,29 @@ export default function OpsConsole() {
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
   }, []);
 
-  // Live updates: the server names the conversation that changed; refetch what could show it.
-  const live = useEventSource<{ id: string }>(eventsUrl("/api/ops/events"), "conversation", ({ id }) => {
-    // The open conversation reloads at once (events for other conversations match no query).
-    queryClient.invalidateQueries({ queryKey: ["conversation", id] });
-    // The list and the metrics reload once for a burst of events.
+  // Asks for one reload of the list and the metrics, however many times it is called within the gap.
+  const scheduleRefresh = () => {
     if (refreshTimer.current === null) refreshTimer.current = window.setTimeout(refreshListAndMetrics, REFRESH_GAP_MS);
-  });
+  };
+
+  // Live updates: the server names the conversation that changed; refetch what could show it.
+  const live = useEventSource<{ id: string }>(
+    eventsUrl("/api/ops/events"),
+    "conversation",
+    ({ id }) => {
+      // The open conversation reloads at once (events for other conversations match no query).
+      queryClient.invalidateQueries({ queryKey: ["conversation", id] });
+      // The list and the metrics reload once for a burst of events.
+      scheduleRefresh();
+    },
+    // The stream has just opened or reopened. The server does not replay what happened while
+    // it was down, so reload everything an event could have changed. ["conversation"] without
+    // an id matches the open conversation, whichever one it is.
+    () => {
+      queryClient.invalidateQueries({ queryKey: ["conversation"] });
+      scheduleRefresh();
+    },
+  );
 
   const onSimulated = (id: string) => {
     queryClient.invalidateQueries({ queryKey: ["conversations"] });
