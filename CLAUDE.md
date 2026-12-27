@@ -38,6 +38,7 @@ Flow: TMS (poll + webhook) → orchestrator → web chat → TMS write-back → 
 - **The owner must understand every line.** Prefer plain, readable Python over clever code. After each task, summarise what changed and why in a few lines.
 - Work in small steps. One task, its tests, then one commit.
 - Do not add a dependency that is not listed here without asking.
+- Backend versions are pinned in `pyproject.toml` and `constraints.txt`; change both together.
 - Never commit secrets. Keys live in `.env`; keep `.env.example` current.
 - Never print or log a real phone number, name or address. Use the masking helper.
 - The LLM never decides a TMS write. It only turns text into a structured outcome. Code validates and writes.
@@ -56,7 +57,7 @@ Flow: TMS (poll + webhook) → orchestrator → web chat → TMS write-back → 
 - pytest, pytest-asyncio, respx
 
 **Frontend**
-- React + TypeScript, Vite, TanStack Query, Tailwind
+- React + TypeScript, Vite, TanStack Query, Tailwind, React Router
 - Server-sent events for live updates
 
 **Hosting (all free)**
@@ -147,7 +148,7 @@ docker compose up -d
 # backend
 cd backend
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -c constraints.txt -e ".[dev]"
 cp ../.env.example ../.env        # then fill it in
 alembic upgrade head
 uvicorn app.main:app --reload
@@ -253,7 +254,7 @@ The start hook always returns a new conversation. If the same AWB under the same
 | `prepaid` | wants to pay online, confirms | `/payment-mode` | close |
 | `rto` | does not want it / never ordered, confirms | `/rto` | close |
 | `opt_out` | says STOP | `/opt-out` | confirm once, never message again |
-| `close_politely` | abuse | none | no argument, give ops contact, close |
+| `close_politely` | abuse with no delivery request in it | none | no argument, give ops contact, close |
 | `redirect` | off-topic | none | steer back to the delivery, stay open |
 | `no_promise` | asks for discount or refund | none | decline, offer re-attempt or return, stay open |
 | `no_reply` | silence | none | one reminder, then hand to ops |

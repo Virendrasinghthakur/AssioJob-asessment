@@ -21,14 +21,16 @@ Phases 1 to 4 cover the half of the score that is tested automatically, so they 
 
 | # | Decision | Choice | Why |
 |---|---|---|---|
-| 1 | Customer channel | Web chat we build, opened from a link (no install) | It is the channel the problem statement names first; no third-party accounts. Channel code sits behind one small interface so WhatsApp can replace it later. |
+| 1 | Customer channel | Web chat we build, opened from a link (no install) | It is the channel the problem statement names first; no third-party accounts. The channel code is thin (`api/chat.py` only passes text to the state machine), so another channel can be added beside it. |
 | 2 | LLM fallback | Direct Gemini call with a JSON schema (`google-genai`), not ADK | One readable function; lighter on Render's free tier |
 | 3 | Sunday or out-of-range day | Offer the next valid day and ask the customer to confirm | Nothing is written without a yes |
 | 4 | Address without a landmark | Ask for the landmark before confirming | The NDR desk asked for it; all gold samples have one |
 | 5 | Seeded NDRs | Ingest all 2,000; full sweep every 5 minutes | A sweep is 40 calls, about 2 minutes at our rate limit |
 | 6 | Ops console access | Open, phone numbers masked on screen | Graders need no credentials; "no login" is a known gap |
 | 7 | Bonus scope | Pincode check and native-script replies; no voice call | Both come with the mandatory work |
-| 8 | Git | Local commits after each task; GitHub remote added later | |
+| 8 | Git | One commit per task; public GitHub repository added on 27 Dec | |
+| 9 | "ruko" / "रुको" alone | Means "wait", not an opt-out | An opt-out cannot be undone; STOP and clear phrases still opt out at once |
+| 10 | Swearing together with a request | Handle the request; close politely only when nothing is asked | An angry customer who names a day is a rescue |
 
 ## Changes from the first brief
 

@@ -39,7 +39,7 @@ one of four fixes, reads it back, and writes it to the TMS only after the custom
 |---|---|---|---|
 | RTO rate on pilot brands | 31% | Below 24% | TMS shipment status |
 | Re-attempt success | Not tracked | Above 70% | Delivered after an agent-booked re-attempt |
-| Time to first contact | Hours | Under 30 minutes | NDR time to first agent message |
+| Time to first contact | Hours | Under 30 minutes | Failed attempt to chat opened (the console shows this); opened by the customer needs a real channel |
 | Median time to resolve | Not tracked | Under 2 hours | Conversation opened to outcome written |
 | Cost per rescued shipment | Desk salary | Under ₹10 | Channel and LLM cost divided by rescued shipments |
 | Wrong or duplicate writes | At least one last quarter | Zero | TMS timeline against our write log |
@@ -59,8 +59,8 @@ sandbox does not provide.
 - Per-brand settings for allowed actions and languages.
 
 **Not in scope for the pilot**
-- WhatsApp itself. The pilot uses a web chat opened from a link; the channel sits behind one small
-  interface so WhatsApp can replace it once Dellivery has an approved business account.
+- WhatsApp itself. The pilot uses a web chat opened from a link; the channel code is thin, so
+  WhatsApp can be added once Dellivery has an approved business account.
 - Outbound voice calls for customers who never reply.
 - Payment collection. The TMS issues the payment link; we only pass it on.
 - Console login and roles. The pilot console is open and masks phone numbers.
