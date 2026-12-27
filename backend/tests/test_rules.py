@@ -845,3 +845,335 @@ def test_adversarial_phrases(text, intent, day_offset, slot):
 def test_adversarial_sweep_covers_each_language():
     for phrases in (ADVERSARIAL_ENGLISH, ADVERSARIAL_HINGLISH, ADVERSARIAL_HINDI, ADVERSARIAL_TAMIL):
         assert len(phrases) >= 15
+
+
+# ---------------------------------------------------------------------------
+# Second review (27 Dec): misreads that returned a WRONG actionable intent.
+# Each block has the phrases that were wrong and their neighbours that must
+# keep working.
+# ---------------------------------------------------------------------------
+
+# R1. STOP. An opt-out is written at once and cannot be undone, so "stop" in
+# an address or a complaint must not count; a real STOP always must.
+@pytest.mark.parametrize("text", [
+    "பஸ் நிறுத்தம் அருகில்",                                  # "near the bus stop"
+    "எண் 12, காந்தி தெரு, பேருந்து நிறுத்தம் அருகில், 600017",
+    "நாளை காலை பஸ் நிறுத்தத்தில் வாங்கிக்கொள்கிறேன்",
+    "Flat 4, Karve Nagar, near last stop, 411052",
+    "12 Gandhi Street, near bus-stop, 600017",
+    "near metro stop, 560038",
+    "Stop & Shop ke saamne, 400021",
+    "Delivery boy did not stop at my house, send again tomorrow morning",
+    "he didn't even stop at my gate",
+    "please stop by tomorrow evening",
+    "phone band karo aur kal aao",
+    "दुकान बंद करो तब आना",
+    "last stop", "one stop solution", "பேருந்து நிறுத்தம்",
+])
+def test_stop_inside_an_address_or_complaint_is_not_an_opt_out(text):
+    assert not is_stop(text)
+    assert parse(text, TODAY).intent != "opt_out"
+
+
+@pytest.mark.parametrize("text", [
+    "स्टॉप", "ஸ்டாப்", "ＳＴＯＰ", "ｓｔｏｐ", "S T O P", "  sToP  ", "Stop.", "pls stop", "ok stop", "ok. stop it",
+    "please stop this", "I said stop", "stop calling", "band karo", "band karo ye sab", "बंद कर दीजिए",
+    "message band karo", "ye message bhejna band karo yaar", "நிறுத்துங்க", "நிறுத்தவும்",
+])
+def test_stop_in_other_scripts_and_as_a_command(text):
+    assert is_stop(text)
+    assert parse(text, TODAY).intent == "opt_out"
+
+
+def test_stop_after_a_long_message_is_still_an_opt_out():
+    # The parser only reads the first part of a very long message, but STOP is
+    # looked for in all of it.
+    assert parse("bla " * 300 + ". STOP", TODAY).intent == "opt_out"
+
+
+def test_addresses_with_a_stop_in_them_are_read_as_addresses():
+    assert parse("Flat 4, Karve Nagar, near last stop, 411052", TODAY) == Parsed(
+        "address_update", None, None, "Flat 4, Karve Nagar", "last stop", "411052")
+    assert parse("எண் 12, காந்தி தெரு, பேருந்து நிறுத்தம் அருகில், 600017", TODAY) == Parsed(
+        "address_update", None, None, "எண் 12, காந்தி தெரு", "பேருந்து நிறுத்தம்", "600017")
+
+
+# R2. Yes / no. A "yes" at the read-back writes to the TMS, so a negated or
+# postponing answer must never be a confirm.
+@pytest.mark.parametrize("text", [
+    "this isn't correct", "that isn't right", "don't confirm", "dont confirm it", "can't confirm now",
+    "I don't think that's right", "wasn't ok",
+    "theek ni hai", "thik nehi hai", "sahi nhin hai", "ठीक नहिं है",
+    "சரி வராது", "அது சரி வராது", "சரியல்ல", "இது சரி அல்ல", "சரிப்படாது", "sari varadhu",
+    "ok wait", "ok ruko", "ok let me think", "ok I will tell you later", "theek hai baad me batata hu",
+    "haan ek minute", "right now I am out", "ok 👎", "ok change it", "ok but call me first",
+    "ठीक है लेकिन रुकिए", "சரி ஆனால் பொறுங்கள்",
+])
+def test_negated_or_postponing_answer_is_never_a_yes(text):
+    assert parse(text, TODAY).intent in ("deny", "unclear")
+
+
+@pytest.mark.parametrize("text, intent", [
+    ("this isn't correct", "deny"), ("don't confirm", "deny"), ("theek ni hai", "deny"), ("ok 👎", "deny"),
+    ("சரி வராது", "unclear"), ("ok wait", "unclear"), ("ok let me think", "unclear"),
+    ("தெரியாது", "unclear"),                    # "I don't know" is not a "no" either
+    # The tag "na" after a yes-word is not a "no".
+    ("kar do na", "confirm"), ("haan na", "confirm"), ("ha na bhai", "confirm"), ("yes na", "confirm"),
+    ("theek hai na", "confirm"),
+    # Plain answers are unchanged.
+    ("ok", "confirm"), ("Yes, correct", "confirm"), ("haan kar do", "confirm"), ("சரிதான்", "confirm"),
+    ("ठीक है भाई", "confirm"), ("That's right", "confirm"), ("na", "deny"), ("nahi na", "deny"),
+    ("ji nahi", "deny"), ("ஆமா இல்ல", "deny"),
+])
+def test_yes_and_no_edges(text, intent):
+    assert parse(text, TODAY).intent == intent
+
+
+# R3. A message that asks for the delivery is not a return, even when it
+# contains a refusal word. (message, intent, day_offset, slot)
+NOT_A_RETURN = [
+    ("No delivery attempt was made. Please deliver tomorrow", "reattempt", 1, None),
+    ("There was no delivery attempt, nobody came", "unclear", None, None),
+    ("Don't deliver without calling me first", "unclear", None, None),
+    ("do not deliver to the security guard, come tomorrow evening", "reattempt", 1, "evening"),
+    ("don't send it to my office, send it home tomorrow", "reattempt", 1, None),
+    ("I will return to Delhi on Friday, deliver on Saturday", "reattempt", 3, None),
+    ("I return to town tomorrow, deliver day after tomorrow", "reattempt", 2, None),
+    ("why was my delivery cancelled? I want it tomorrow", "reattempt", 1, None),
+    ("I didn't cancel the order, deliver it tomorrow", "reattempt", 1, None),
+    ("my flight got cancelled so I am home tomorrow, please deliver", "reattempt", 1, None),
+    ("I don't want it today, send tomorrow", "reattempt", 1, None),
+    ("abhi nahi chahiye, kal bhej do", "unclear", None, None),          # "not now": which half is meant?
+    ("अभी नहीं चाहिए, कल भेजो", "unclear", None, None),
+    ("I don't need it now, bring it tomorrow evening", "unclear", None, None),
+    ("abhi mat bhejo, next week bhejna", "unclear", None, None),
+    ("call karne ki zarurat nahi, kal bhej do", "reattempt", 1, None),
+    ("फोन करने की जरूरत नहीं, कल भेज दो", "reattempt", 1, None),
+    ("கால் பண்ண தேவையில்லை, நாளை வாங்க", "reattempt", 1, None),
+    ("call not needed, just come tomorrow morning", "reattempt", 1, "morning"),
+    ("kal wapas le aana parcel", "reattempt", 1, None),                 # "bring it back to me"
+    ("parcel wapas le aao kal subah", "reattempt", 1, "morning"),
+    ("please return my call", "unclear", None, None),
+    ("maine delivery boy ko mana kar diya tha kyunki cash nahi tha, ab kal bhej do", "unclear", None, None),
+    ("kal bhejna mat bhoolna", "reattempt", 1, None),                   # "do not forget to send it"
+    # Neighbours: these are still returns.
+    ("return it", "rto", None, None),
+    ("return to sender", "rto", None, None),
+    ("cancel my order", "rto", None, None),
+    ("Cancel karo", "rto", None, None),
+    ("not needed", "rto", None, None),
+    ("ab zarurat nahi", "rto", None, None),
+    ("Nahi chahiye ab, wapas le jao", "rto", None, None),
+    ("no delivery please", "rto", None, None),
+    ("don't deliver it", "rto", None, None),
+    ("never deliver this to me", "rto", None, None),
+    ("mat bhejna", "rto", None, None),
+    # A day in a return request is when to cancel, not a delivery day.
+    ("cancel it today", "rto", None, None),
+    ("please cancel today itself", "rto", None, None),
+    ("aaj hi cancel kar do", "rto", None, None),
+    ("abhi cancel kar do", "rto", None, None),                          # "cancel it right now"
+    ("Not interested, send it back tomorrow", "rto", None, None),
+    ("abhi nahi chahiye", "unclear", None, None),                       # "not now" is not a return
+    ("not now", "deny", None, None),
+]
+
+
+@pytest.mark.parametrize("text, intent, day_offset, slot", NOT_A_RETURN)
+def test_a_request_with_a_refusal_word_is_not_a_return(text, intent, day_offset, slot):
+    parsed = parse(text, TODAY)
+    assert (parsed.intent, parsed.day_offset, parsed.slot) == (intent, day_offset, slot)
+
+
+def test_refusing_the_old_address_and_giving_a_new_one_is_an_address_change():
+    parsed = parse("Don't deliver at the old address. New address: Flat 302, Green Park, near SBI ATM, 110016", TODAY)
+    assert parsed == Parsed("address_update", None, None, "Flat 302, Green Park", "SBI ATM", "110016")
+
+
+# R4. "phone pe" is "on the phone", and "online" alone is not a payment.
+@pytest.mark.parametrize("text, intent", [
+    ("kal aane se pehle phone pe bata dena", "reattempt"),
+    ("mujhe phone pe call karo", "unclear"),
+    ("फोन पे बात करो", "unclear"),
+    ("delivery boy ne phone pe kaha kal aayega", "reattempt"),
+    ("I checked online, it says delivery attempted but nobody came", "unclear"),
+    ("maine online dekha delivered dikha raha hai", "unclear"),
+    ("online complaint karunga", "unclear"),
+    ("I will complain online", "unclear"),
+    ("delivery boy ke paas scanner nahi tha", "unclear"),
+    # Neighbours: real payment requests.
+    ("phonepe se pay kar dunga", "prepaid"),
+    ("phone pe se payment karunga", "prepaid"),
+    ("phone pe kar du?", "prepaid"),
+    ("फोन पे से भेज दूं?", "prepaid"),
+    ("online pay karna hai", "prepaid"),
+    ("online kar du?", "prepaid"),
+    ("online de dunga", "prepaid"),
+    ("scanner bhejo, pay kar deta hu", "prepaid"),
+    ("கேஷ் இல்லை, ஆன்லைனில் கட்டுகிறேன்", "prepaid"),
+    ("Cash nahi tha. Online pay kar sakta hoon kya?", "prepaid"),
+])
+def test_prepaid_needs_a_real_payment_request(text, intent):
+    assert parse(text, TODAY).intent == intent
+
+
+# R5. A refusal in another spelling must not fall through to "wants delivery".
+@pytest.mark.parametrize("text", [
+    "ni chahiye", "nahin chaiye", "nai chaiye", "nhi chahie", "ab chahiye nhi", "mujhe chahiye nahin",
+    "चाहिये नहीं", "नहि चाहिए", "ना चाहिए",
+    "I didn't want this", "I don't really want it", "i dnt want it", "I dont even want it",
+    "நான் இதை வாங்க விரும்பவில்லை", "வாங்க முடியாது",
+    "nahi chahiye, wapas mat bhejna", "वापस मत भेजना, नहीं चाहिए",
+    "I do not want it, do not return to my house again",
+])
+def test_refusal_in_another_spelling_is_a_return(text):
+    assert parse(text, TODAY) == Parsed(intent="rto")
+
+
+@pytest.mark.parametrize("text, intent", [
+    ("I don't think I want it", "unclear"),
+    ("mujhe ye nahi ab chahiye", "unclear"),
+    ("na chahiye", "deny"),
+    # Neighbours: a "not" in another clause does not cancel the request.
+    ("I was not home, please redeliver", "reattempt"),
+    ("deliver nahi hua, dobara bhej do", "reattempt"),
+    ("don't cancel, deliver it", "reattempt"),
+    ("return mat karo, mujhe chahiye", "reattempt"),
+    ("mujhe chahiye", "reattempt"),
+    ("Yes I want it", "reattempt"),
+])
+def test_a_want_word_next_to_a_not_is_not_a_request(text, intent):
+    assert parse(text, TODAY).intent == intent
+
+
+# R6. Day and slot: the time that does NOT work is named first, without a comma.
+@pytest.mark.parametrize("text, day_offset, slot", [
+    ("I am not home today please come tomorrow", 1, None),
+    ("today I am out please deliver tomorrow", 1, None),
+    ("come tomorrow as I am not home today", 1, None),
+    ("आज घर पर नहीं हूं कल भेज दो", 1, None),
+    ("இன்று வீட்டில் இல்லை நாளை வாங்க", 1, None),
+    ("kal ghar pe nahi hu parso bhej do", 2, None),
+    ("kal busy hu parso aana", 2, None),
+    ("tomorrow i am busy come day after", 2, None),
+    ("aaj main bahar hu kal subah bhej do", 1, "morning"),
+    ("Monday I am travelling, deliver on Thursday", 1, None),
+    ("kal saale ki shaadi hai, parso bhej do", 2, None),               # the first day is the reason
+    ("kal office hai parso chhutti hai tab bhejo", 2, None),
+    ("I leave for office in the morning so come in the evening", None, "evening"),
+    ("subah office jata hu shaam ko aana", None, "evening"),
+    ("I am not available in the morning come in the evening", None, "evening"),
+    ("meri night duty hai, subah aana", None, "morning"),
+    ("I work night shift, deliver in the morning", None, "morning"),
+    ("delivery ka samay 5 baje rakho", None, "evening"),                # "samay 5" is not May 5
+    ("Kumar 5 baje tak aa jayega", None, "evening"),                    # "Kumar 5" is not March 5
+    ("around 5 may be fine", None, "evening"),
+    # Neighbours.
+    ("kal subah bhej do", 1, "morning"),
+    ("mere office bhej do kal", 1, None),
+    ("kal, shaam ko bhej do", 1, "evening"),
+    ("5 May", 133, None),
+    ("May 5", 133, None),
+    ("Saturday morning", 3, "morning"),
+    ("kal mat aana parso aana", 2, None),
+])
+def test_the_time_asked_for_wins_over_the_time_ruled_out(text, day_offset, slot):
+    assert parse(text, TODAY) == Parsed(intent="reattempt", day_offset=day_offset, slot=slot)
+
+
+@pytest.mark.parametrize("text, intent", [
+    ("mat aana aaj", "deny"),                                           # only rules today out
+    ("मत आना कल", "deny"),
+    ("I sat at home the whole day, nobody came", "unclear"),            # "sat" is not Saturday
+    ("come after 2 hours", "unclear"),                                  # not 2 o'clock
+    ("after 1 week please", "unclear"),
+    ("2/3 din me aa jana", "reattempt"),                                # not the 2nd of March
+])
+def test_words_that_only_look_like_a_day_or_time(text, intent):
+    parsed = parse(text, TODAY)
+    assert (parsed.intent, parsed.day_offset, parsed.slot) == (intent, None, None)
+
+
+# R9. Addresses.
+@pytest.mark.parametrize("text", [
+    "I was home all 3 days, nobody came",
+    "main 3 din se ghar pe hu, koi nahi aaya",
+    "I called your helpline 3 times, nobody came to my home",
+    "delivery boy called 2 times but did not come to my house",
+    "I live on the 3rd floor, he didn't come up",
+    "10/15 min me aao",
+    "guard ke paas chhod dena", "padosi ke paas de do", "गार्ड के पास छोड़ दो",
+    "delivery boy ke paas change nahi tha",
+    "Can I collect it from a nearby hub?",
+    "call me on 9876 543210", "my complaint number is 123456",
+    "my flat is 1204", "total 1299",
+])
+def test_complaints_and_numbers_are_not_an_address(text):
+    parsed = parse(text, TODAY)
+    assert parsed.intent != "address_update"
+    assert (parsed.line1, parsed.landmark, parsed.pincode) == (None, None, None)
+
+
+@pytest.mark.parametrize("text, line1, landmark, pincode", [
+    # Typed without commas: the house number must not end up in the landmark.
+    ("Makan no 45 gali no 3 shiv mandir ke paas 110016", "Makan no 45 gali no 3", "shiv mandir", "110016"),
+    ("मकान नंबर 45 गली नंबर 3 शिव मंदिर के पास 110016", "मकान नंबर 45 गली नंबर 3", "शिव मंदिर", "110016"),
+    ("கதவு எண் 12 காந்தி தெரு முருகன் கோவில் அருகில் 600017", "கதவு எண் 12 காந்தி தெரு", "முருகன் கோவில்", "600017"),
+    # A phone number is not part of the address.
+    ("Flat 302, Green Park, near SBI, 110016. Call 9876543210", "Flat 302, Green Park", "SBI", "110016"),
+    # The corrected pincode, not the one being corrected.
+    ("pincode 400021 nahi, 400012 hai", None, None, "400012"),
+    ("５６００３８", None, None, "560038"),                    # full-width digits
+    ("House 14, near City Mall", "House 14", "City Mall", None),
+    ("3rd floor, Sai Residency", "3rd floor, Sai Residency", None, None),
+])
+def test_address_parts_second_review(text, line1, landmark, pincode):
+    parsed = parse(text, TODAY)
+    assert parsed.intent == "address_update"
+    assert (parsed.line1, parsed.landmark, parsed.pincode) == (line1, landmark, pincode)
+
+
+# R10. Everyday words that are also insults or promise words.
+@pytest.mark.parametrize("text, intent, day_offset, slot", [
+    ("ghar pe kutta hai, gate pe call karna", "unclear", None, None),   # a dog at the gate
+    ("gate par kutta hai kal subah aana", "reattempt", 1, "morning"),
+    ("गेट पर कुत्ता है, फोन करना", "unclear", None, None),
+    ("வீட்டில் நாய் இருக்கிறது, கேட்டில் அழைக்கவும்", "unclear", None, None),
+    ("साले की शादी में हूं, परसों भेजो", "reattempt", 2, None),        # brother-in-law
+    ("a thief stole my phone so I could not answer, deliver tomorrow", "reattempt", 1, None),
+    ("Is this a scam?", "unclear", None, None),                         # a wary customer, not abuse
+    ("yeh fraud to nahi hai?", "unclear", None, None),
+    ("kya ye scam hai", "unclear", None, None),
+    ("is this message fraud or real", "unclear", None, None),
+    ("main office me kam kar raha hu, shaam ko bhej do", "reattempt", None, "evening"),   # "kam" = work
+    ("abhi mere paas paise kam hai, parso bhejo", "reattempt", 2, None),
+    ("abhi paise kam hain, 2 din baad aana", "reattempt", 2, None),
+    ("delivery chhut gayi thi, kal bhej do", "reattempt", 1, None),
+    # Neighbours: still abuse, still a promise request.
+    ("tum kutte ho", "abuse", None, None),
+    ("saale chor", "abuse", None, None),
+    ("you thieves", "abuse", None, None),
+    ("this is a scam", "abuse", None, None),
+    ("fraud company", "abuse", None, None),
+    ("price kam kar do", "promise_request", None, None),
+    ("thoda kam kar do", "promise_request", None, None),
+    ("kuch chhoot milegi", "promise_request", None, None),
+])
+def test_everyday_words_that_are_also_insults_or_promise_words(text, intent, day_offset, slot):
+    parsed = parse(text, TODAY)
+    assert (parsed.intent, parsed.day_offset, parsed.slot) == (intent, day_offset, slot)
+
+
+# R12. Long input must not hold up the server (parse runs on the event loop).
+@pytest.mark.parametrize("unit", [
+    "kal subah ", "நாளை காலை ", "aaj kal parso subah shaam monday ", "नमस्ते दोस्त 5 ", "abc ke ", "a. ",
+    "house 12 hello world ", "123456 abc ",
+])
+def test_a_long_adversarial_message_is_parsed_quickly(unit):
+    import time
+    text = (unit * 2000)[:2000]
+    started = time.perf_counter()
+    parsed = parse(text, TODAY)
+    is_stop(text)
+    assert time.perf_counter() - started < 0.5
+    assert parsed.intent in INTENTS
