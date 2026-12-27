@@ -7,7 +7,7 @@ services:
     plan: free
     region: ohio                  # next to the Neon database (us-east-2)
     rootDir: backend
-    buildCommand: pip install -e .
+    buildCommand: pip install -c constraints.txt -e .
     startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
@@ -23,7 +23,11 @@ services:
         value: https://d2fx6o52qv8n2b.cloudfront.net
       - key: EVAL_HOOKS_ENABLED
         value: "true"
-      # The OTHER service's public URL: the console (static site) below, not this API.
+      # Render makes up a value; copy it from the dashboard when registering the webhook:
+      # https://<api>/api/webhook/ndr?token=<secret>
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      # The OTHER service's public URL (https://...): the console (static site) below, not this API.
       # The browser is only allowed to call the API from that address (CORS).
       - key: FRONTEND_ORIGIN
         sync: false
@@ -32,7 +36,7 @@ services:
     name: dellivery-ndr-console
     runtime: static
     rootDir: frontend
-    buildCommand: npm install && npm run build
+    buildCommand: npm ci && npm run build
     staticPublishPath: dist
     routes:
       - type: rewrite
@@ -42,7 +46,7 @@ services:
       # package-lock.json needs Node ^20.19.0 or >=22.12.0 (Vite), so do not rely on Render's default.
       - key: NODE_VERSION
         value: 22.12.0
-      # The OTHER service's public URL: the API above, not this site.
+      # The OTHER service's public URL (https://...): the API above, not this site.
       # The value is baked into the bundle at build time, so after changing it
       # the static site must be rebuilt (Manual Deploy) before it takes effect.
       - key: VITE_API_BASE

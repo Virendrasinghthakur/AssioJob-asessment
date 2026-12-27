@@ -107,8 +107,7 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 ## Environment
 
 - Windows, Git Bash. Python 3.12 venv at `backend/.venv`. Node 24.
-- `.env` in the repo root (gitignored) holds `DATABASE_URL` (Neon, us-east-2), `TMS_API_KEY` (sandbox tenant
-  `tb8706763`), `GOOGLE_API_KEY`. `app/config.py` loads it; do not `source` it in a shell (the URL contains `&`).
+- `.env` in the repo root (gitignored) holds `DATABASE_URL` (Neon, us-east-2), `TMS_API_KEY` (a sandbox tenant), `GOOGLE_API_KEY`. `app/config.py` loads it; do not `source` it in a shell (the URL contains `&`).
 - Neon: the URL is converted for asyncpg in `app/db.py`. Migrations and tests use the direct host
   (the `-pooler` part of the hostname is removed); the app uses the pooled one.
 - Docker is installed but was not running; everything uses Neon.

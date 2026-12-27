@@ -1,0 +1,19 @@
+# The free Render service sleeps after 15 minutes without traffic, and the poller
+# and reminders sleep with it. This calls /health every 10 minutes.
+# Set the repository variable HEALTH_URL (Settings > Secrets and variables >
+# Actions > Variables) to https://<api>/health. Without it the job is skipped.
+# GitHub may start scheduled runs late, so an outside pinger is the better one.
+name: Keep awake
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    if: vars.HEALTH_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl --fail --silent --show-error --max-time 90 --retry 2 "$HEALTH_URL"
+        env:
+          HEALTH_URL: ${{ vars.HEALTH_URL }}

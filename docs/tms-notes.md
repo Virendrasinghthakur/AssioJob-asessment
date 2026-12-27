@@ -8,7 +8,7 @@ The API key is in `.env` only and is never written here.
 `POST /v1/sandbox/tenants` with `{"name": "..."}` returns **201**:
 
 ```json
-{"tenant_id": "tb8706763", "api_key": "<in .env>", "ndr_events": 2000}
+{"tenant_id": "t00000000", "api_key": "<in .env>", "ndr_events": 2000}
 ```
 
 ## Errors
