@@ -66,11 +66,11 @@ async def test_every_accepted_payload_shape_starts_one_conversation(session_fact
 
     fetch = respx.get(f"{BASE}/v1/ndr").mock(side_effect=tms_ndr)
     payloads = [
-        {**ndr_event("W1"), "customer": {"name": "Forged Name", "phone": "9999999999"}},   # the NDR itself
-        {"event": "ndr.created", "data": ndr_event("W2")},
-        {"type": "ndr.created", "ndr": ndr_event("W3")},
-        {"payload": ndr_event("W4")},
-        {"event": "ndr.created", "data": {"awb": "W5"}},
+        {**ndr_event("DLVW01"), "customer": {"name": "Forged Name", "phone": "9999999999"}},   # the NDR itself
+        {"event": "ndr.created", "data": ndr_event("DLVW02")},
+        {"type": "ndr.created", "ndr": ndr_event("DLVW03")},
+        {"payload": ndr_event("DLVW04")},
+        {"event": "ndr.created", "data": {"awb": "DLVW05"}},
     ]
 
     caplog.set_level(logging.INFO)
@@ -82,11 +82,11 @@ async def test_every_accepted_payload_shape_starts_one_conversation(session_fact
         resp = await http.post("/api/webhook/ndr", json=payloads[1])
         assert (resp.status_code, resp.json()) == (200, {"received": True, "started": False})
 
-    assert fetch.call_count == 6                # one TMS read per request
+    assert fetch.call_count == 5                # the repeat was answered from our own database
     async with session_factory() as session:
         awbs = sorted(await session.scalars(select(Conversation.awb)))
         names = set(await session.scalars(select(Shipment.customer_name)))
-    assert awbs == ["W1", "W2", "W3", "W4", "W5"]
+    assert awbs == ["DLVW01", "DLVW02", "DLVW03", "DLVW04", "DLVW05"]
     assert names == {"Asha Rao"}                # customer data in the request body was ignored
 
     # The log shows the shape of the payload but none of its values.
@@ -95,19 +95,44 @@ async def test_every_accepted_payload_shape_starts_one_conversation(session_fact
 
 
 @respx.mock
-async def test_bad_bodies_get_400_and_a_tms_failure_still_gets_200(fake_tms):
-    # No database is needed: none of these requests gets as far as ingesting.
-    async with make_http(session_factory=None) as http:
-        for body in ({"event": "ndr.created"}, {"data": {"customer": {}}}, {"awb": ""}, ["W1"]):
+async def test_bad_bodies_get_400_and_a_tms_failure_still_gets_200(session_factory, fake_tms, caplog):
+    # As in main.py: our own loggers at INFO, libraries (httpx logs every URL) at WARNING.
+    caplog.set_level(logging.INFO, logger="app")
+    async with make_http(session_factory) as http:
+        for body in ({"event": "ndr.created"}, {"data": {"customer": {}}}, {"awb": ""}, ["DLVW01"]):
             assert (await http.post("/api/webhook/ndr", json=body)).status_code == 400
         assert (await http.post("/api/webhook/ndr", content=b"not json")).status_code == 400
 
+        # An "awb" that is not letters and digits of a sensible length is refused
+        # before anything is done with it: no TMS request (respx would fail on an
+        # unmocked call) and no log line.
+        for awb in ("Asha Rao 9000000001", "DLVW01\nforged log line", "W1", "D" * 41):
+            assert (await http.post("/api/webhook/ndr", json={"awb": awb})).status_code == 400
+        assert "Asha" not in caplog.text and "forged" not in caplog.text
+
         # The TMS is down while we fetch the full event: answer 200, the poller catches up.
         respx.get(f"{BASE}/v1/ndr").respond(500)
-        resp = await http.post("/api/webhook/ndr", json={"event": "ndr.created", "data": {"awb": "W9"}})
+        resp = await http.post("/api/webhook/ndr", json={"event": "ndr.created", "data": {"awb": "DLVW09"}})
         assert (resp.status_code, resp.json()) == (200, {"received": True, "started": False})
 
         # The TMS does not know the AWB at all.
         respx.get(f"{BASE}/v1/ndr").respond(200, json={"data": [], "next_page": None})
-        resp = await http.post("/api/webhook/ndr", json={"awb": "W10"})
+        resp = await http.post("/api/webhook/ndr", json={"awb": "DLVW10"})
         assert (resp.status_code, resp.json()) == (200, {"received": True, "started": False})
+
+    # A value of the right shape can still be a phone number, so the AWB from the
+    # request is never logged while the TMS has not confirmed it.
+    assert "DLVW09" not in caplog.text and "DLVW10" not in caplog.text
+
+
+@respx.mock
+async def test_a_closed_ndr_does_not_open_a_chat(session_factory, fake_tms):
+    closed = {**ndr_event("DLVW20"), "status": "closed"}
+    respx.get(f"{BASE}/v1/ndr").respond(200, json={"data": [closed], "next_page": None})
+
+    async with make_http(session_factory) as http:
+        resp = await http.post("/api/webhook/ndr", json={"awb": "DLVW20"})
+    assert (resp.status_code, resp.json()) == (200, {"received": True, "started": False})
+
+    async with session_factory() as session:
+        assert list(await session.scalars(select(Conversation.awb))) == []

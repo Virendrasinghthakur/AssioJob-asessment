@@ -4,6 +4,7 @@
 - poll_ndr          walk the TMS list of open NDRs and ingest the ones we have not seen
 - send_reminders    the single reminder after silence
 - hand_over_silent  still silent after the reminder: the NDR desk takes it
+- hand_over_interrupted_writes  a TMS write that never finished: the NDR desk checks it
 
 Every job is a plain `async def` that takes a session factory, so a test can call
 it directly. The scheduler at the bottom only decides WHEN they run.
@@ -27,11 +28,19 @@ log = logging.getLogger(__name__)
 # States in which we are waiting for the customer. "writing", "closed",
 # "handed_to_ops" and "opted_out" are never reminded.
 WAITING_STATES = ("opened", "collecting", "awaiting_confirmation")
+# "writing" normally lasts a few seconds. A conversation still in it after this
+# long was interrupted (a restart in the middle of the write, or a failed save).
+WRITE_STUCK_AFTER_MINUTES = 5
 
 INGEST_CONCURRENCY = 5      # conversations started at the same time during a sweep
 BATCH_SIZE = 100            # reminders / hand-overs saved in one commit
 MAX_BATCHES_PER_RUN = 10    # so one run handles at most 1,000 and then lets the next run continue
 FIRST_POLL_DELAY_SECONDS = 5
+# Wait between two pages of a sweep. A sweep is about 40 pages; without a pause
+# the first 25 go out at once and fill the rate limit, and a customer's
+# confirmed write on the same key then waits up to a minute behind the sweep.
+# With 3 seconds the sweep uses at most 20 of the 25 requests in any minute.
+POLL_PAGE_PAUSE_SECONDS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +105,7 @@ async def poll_ndr(session_factory) -> int:
         waiting: list[dict] = []        # new events not yet ingested
 
         try:
-            async for ndr in client.iter_ndr(status="open"):
+            async for ndr in client.iter_ndr(status="open", pause_seconds=POLL_PAGE_PAUSE_SECONDS):
                 awb = ndr.get("awb")
                 if not awb or awb in known:
                     continue
@@ -179,9 +188,29 @@ async def hand_over_silent(session_factory, now: datetime | None = None) -> int:
     return handed
 
 
-def _silent_conversations(silent_since: datetime):
-    """Conversations (with their shipment) that wait for a customer who has not
-    been active since `silent_since`. Oldest first, one batch."""
+async def hand_over_interrupted_writes(session_factory, now: datetime | None = None) -> int:
+    """Hand conversations to the NDR desk when they are stuck in "writing".
+
+    The customer has already said yes and will not write again, so without this
+    job the conversation would look "in progress" for ever. We do NOT send the
+    write again from here: we cannot know whether the TMS applied it, so a
+    person looks at the shipment. Conversations a human has already taken over
+    are left alone, as in the other silence jobs. Returns how many were handed over.
+    """
+    now = now or utcnow()
+    stuck_since = now - timedelta(minutes=WRITE_STUCK_AFTER_MINUTES)
+    # The last activity of a "writing" conversation is the customer's yes.
+    query = _silent_conversations(stuck_since, states=("writing",))
+
+    handed = await _run_in_batches(session_factory, query, _hand_over_interrupted)
+    if handed:
+        log.info("handed to ops after an interrupted write: %d", handed)
+    return handed
+
+
+def _silent_conversations(silent_since: datetime, states: tuple = WAITING_STATES):
+    """Conversations (with their shipment) in one of `states` whose customer has
+    not been active since `silent_since`. Oldest first, one batch."""
     # Last activity = the later of "created" and "last customer message".
     # A customer message is always later than the creation, so: the message
     # time if there is one, otherwise the creation time.
@@ -190,13 +219,18 @@ def _silent_conversations(silent_since: datetime):
         select(Conversation, Shipment)
         .join(Shipment, Shipment.awb == Conversation.awb)
         .where(
-            Conversation.state.in_(WAITING_STATES),
+            Conversation.state.in_(states),
             Conversation.opted_out.is_(False),
             Conversation.human_takeover.is_(False),
             last_activity < silent_since,
         )
         .order_by(Conversation.created_at)
         .limit(BATCH_SIZE)
+        # Lock the conversation rows until the batch commits. Without the lock
+        # a customer could finish (state "closed") between our read and our
+        # save, and the hand-over would overwrite that. skip_locked: a row that
+        # a customer's request is saving right now is left for the next run.
+        .with_for_update(skip_locked=True, of=Conversation)
     )
 
 
@@ -208,6 +242,11 @@ def _hand_over(session, conversation, shipment):
     message = hand_to_ops(session, conversation, reason="no_reply")
     conversation.outcome = "no_reply"
     return message
+
+
+def _hand_over_interrupted(session, conversation, shipment):
+    # No outcome is set: we do not know whether the write reached the TMS.
+    return hand_to_ops(session, conversation, reason="write_interrupted")
 
 
 async def _run_in_batches(session_factory, query, act) -> int:
@@ -279,7 +318,10 @@ def start_scheduler() -> None:
     scheduler = AsyncIOScheduler(timezone=timezone.utc)
     # max_instances=1: a slow run is never joined by a second copy of itself.
     # coalesce=True: if several runs were missed, run once, not once per missed run.
-    common = {"max_instances": 1, "coalesce": True}
+    # misfire_grace_time=None: a run that starts late still runs. The default is
+    # 1 second, and on a small busy host a late run would be skipped until the
+    # next interval.
+    common = {"max_instances": 1, "coalesce": True, "misfire_grace_time": None}
     first_poll = datetime.now(timezone.utc) + timedelta(seconds=FIRST_POLL_DELAY_SECONDS)
     scheduler.add_job(_run_safely, "interval", args=[poll_ndr], id="poll_ndr",
                       seconds=config.POLL_INTERVAL_SECONDS, next_run_time=first_poll, **common)
@@ -287,6 +329,8 @@ def start_scheduler() -> None:
                       minutes=1, **common)
     scheduler.add_job(_run_safely, "interval", args=[hand_over_silent], id="hand_over_silent",
                       minutes=1, **common)
+    scheduler.add_job(_run_safely, "interval", args=[hand_over_interrupted_writes],
+                      id="hand_over_interrupted_writes", minutes=1, **common)
     scheduler.start()
     _scheduler = scheduler
     log.info("scheduler started (poll every %ds)", config.POLL_INTERVAL_SECONDS)

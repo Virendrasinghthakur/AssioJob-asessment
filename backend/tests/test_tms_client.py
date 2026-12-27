@@ -1,8 +1,11 @@
 """TMS client and limiter tests. respx fakes the TMS; no real waiting happens."""
+import logging
+
 import httpx
 import pytest
 import respx
 
+from app.tms import client as client_module
 from app.tms.client import MAX_TRIES, TMSClient, TMSError, TMSUnavailable, get_client
 from app.tms.limiter import RateLimiter
 
@@ -130,6 +133,34 @@ async def test_4xx_is_not_retried_and_carries_the_code(client):
     assert route.call_count == 1
 
 
+@respx.mock
+async def test_2xx_with_an_unreadable_body_is_retried_like_a_lost_response(client):
+    # An empty 200 and a 204 used to escape as JSONDecodeError (a 500 for our caller).
+    route = respx.post(f"{BASE}/v1/shipments/A1/rto").mock(side_effect=[
+        httpx.Response(200),
+        httpx.Response(204),
+        httpx.Response(200, json={"awb": "A1", "status": "RTO_CONFIRMED"}),
+    ])
+    assert (await client.write("A1", "rto", {"reason": "x"}, "key-1"))["status"] == "RTO_CONFIRMED"
+    assert [call.request.headers["Idempotency-Key"] for call in route.calls] == ["key-1"] * 3
+
+    # If it never gets better the caller sees TMSUnavailable, which makes the
+    # write-back read the shipment.
+    respx.post(f"{BASE}/v1/shipments/A2/rto").respond(200, text="not json")
+    with pytest.raises(TMSUnavailable):
+        await client.write("A2", "rto", {"reason": "x"}, "key-2")
+
+
+@respx.mock
+async def test_the_pincode_is_not_logged_when_a_check_fails(client, caplog):
+    respx.get(f"{BASE}/v1/pincodes/400013").respond(500)
+    caplog.set_level(logging.WARNING)
+    with pytest.raises(TMSUnavailable) as caught:
+        await client.check_pincode("400013")
+    assert "400013" not in caplog.text and "400013" not in str(caught.value)
+    assert "/v1/pincodes/******" in caplog.text
+
+
 # ---- writes ------------------------------------------------------------------
 
 @respx.mock
@@ -141,6 +172,26 @@ async def test_write_reuses_the_same_idempotency_key_on_retry(client):
     await client.write("A1", "reattempt", {"date": "2026-12-24", "slot": "morning"}, "key-1")
     keys = [call.request.headers["Idempotency-Key"] for call in route.calls]
     assert keys == ["key-1", "key-1"]
+
+
+@respx.mock
+async def test_posts_without_an_idempotency_key_are_not_repeated_after_a_lost_response(client):
+    # The TMS may have created the NDR before the response was lost; a second
+    # POST would create a second one.
+    create = respx.post(f"{BASE}/v1/sandbox/ndr").mock(side_effect=httpx.ReadTimeout("response lost"))
+    with pytest.raises(TMSUnavailable):
+        await client.create_test_ndr("ADDRESS_ISSUE")
+    assert create.call_count == 1
+
+    register = respx.post(f"{BASE}/v1/webhooks").respond(200)       # 200 with an empty body
+    with pytest.raises(TMSUnavailable):
+        await client.register_webhook("https://example.test/hook")
+    assert register.call_count == 1
+
+    # A 5xx is an answer, not a lost one: that is still retried.
+    create.mock(side_effect=[httpx.Response(500), httpx.Response(201, json={"awb": "DLVS1"})])
+    assert await client.create_test_ndr("ADDRESS_ISSUE") == {"awb": "DLVS1"}
+    assert create.call_count == 3
 
 
 # ---- pagination ----------------------------------------------------------------
@@ -168,6 +219,26 @@ async def test_get_ndr_returns_none_when_unknown(client):
     assert await client.get_ndr("NOPE") is None
 
 
+@respx.mock
+async def test_iter_ndr_stops_when_next_page_does_not_advance(client):
+    # A TMS that keeps answering "next_page: 1" must not make us loop for ever.
+    route = respx.get(f"{BASE}/v1/ndr").respond(200, json={"data": [{"awb": "A1"}], "next_page": 1})
+    assert [event["awb"] async for event in client.iter_ndr()] == ["A1"]
+    assert route.call_count == 1
+
+    route = respx.get(f"{BASE}/v1/ndr").respond(200, json={"data": [{"awb": "A1"}], "next_page": "2"})
+    assert [event["awb"] async for event in client.iter_ndr()] == ["A1"]
+
+
+@respx.mock
+async def test_iter_ndr_pauses_between_pages_when_asked(client, fake_time):
+    pages = {"1": 2, "2": 3, "3": None}
+    respx.get(f"{BASE}/v1/ndr").mock(side_effect=lambda request: httpx.Response(
+        200, json={"data": [], "next_page": pages[request.url.params["page"]]}))
+    assert [event async for event in client.iter_ndr(pause_seconds=3)] == []
+    assert fake_time.sleeps == [3, 3]      # before pages 2 and 3, not before the first or after the last
+
+
 # ---- one client per key ----------------------------------------------------------
 
 async def test_get_client_gives_each_key_its_own_limiter():
@@ -177,3 +248,24 @@ async def test_get_client_gives_each_key_its_own_limiter():
     assert a.limiter is not b.limiter
     await a.close()
     await b.close()
+
+
+@respx.mock
+async def test_made_up_keys_cannot_fill_the_memory(monkeypatch):
+    monkeypatch.setattr(client_module, "_clients", type(client_module._clients)())
+    first = get_client("key-0")
+    for number in range(1, client_module.MAX_CLIENTS):
+        get_client(f"key-{number}")
+    assert get_client("key-0") is first            # still remembered, and now the most recently used
+
+    get_client("one-key-too-many")
+    assert len(client_module._clients) == client_module.MAX_CLIENTS
+    assert "key-1" not in client_module._clients   # the one used longest ago was dropped
+    assert "key-0" in client_module._clients
+
+    # Clients share the connections but each sends its own key.
+    route = respx.get(f"{BASE}/v1/shipments/A1").respond(200, json={"awb": "A1"})
+    for key in ("key-a", "key-b"):
+        await TMSClient(key, base_url=BASE).get_shipment("A1")
+    assert [call.request.headers["Authorization"] for call in route.calls] == ["Bearer key-a", "Bearer key-b"]
+    await first.close()

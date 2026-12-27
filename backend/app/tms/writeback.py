@@ -147,7 +147,10 @@ async def _verify_by_reading(client: TMSClient, awb: str, action: str, payload: 
     try:
         shipment = await client.get_shipment(awb)
     except (TMSUnavailable, TMSError):
-        # We cannot even read. Leave the row `failed`; a later call retries with the same key.
+        # We cannot even read, so we still do not know whether the write was
+        # applied. The row is marked `failed` and nothing sends it again by
+        # itself: the state machine hands the conversation to ops, and a person
+        # checks the shipment in the TMS.
         return WriteResult(ok=False, response=None, error_code=UNAVAILABLE)
 
     if change_is_applied(action, payload, shipment):

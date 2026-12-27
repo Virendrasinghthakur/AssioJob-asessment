@@ -142,6 +142,22 @@ async def test_poll_ends_quietly_when_the_tms_goes_down(session_factory, fake_tm
     assert route.call_count == calls_so_far
 
 
+@respx.mock
+async def test_poll_pauses_between_pages(session_factory, fake_tms, monkeypatch):
+    # The pause leaves room in the rate limit for customers' own requests.
+    pauses = []
+
+    async def remember(seconds):
+        pauses.append(seconds)
+
+    monkeypatch.setattr(fake_tms, "_sleep", remember)
+    pages = {1: ndr_page([], next_page=2), 2: ndr_page([], next_page=3), 3: ndr_page([], next_page=None)}
+    respx.get(f"{BASE}/v1/ndr").mock(side_effect=lambda request: pages[int(request.url.params["page"])])
+
+    assert await jobs.poll_ndr(session_factory) == 0
+    assert pauses == [jobs.POLL_PAGE_PAUSE_SECONDS] * 2
+
+
 # ---- reminder ------------------------------------------------------------------
 
 async def test_reminder_is_sent_once_when_due(session_factory, monkeypatch):
@@ -209,15 +225,70 @@ async def test_hand_over_after_the_reminder_and_who_is_left_alone(session_factor
     assert await count(session_factory, Message) == 3
 
 
+async def test_interrupted_write_is_handed_to_ops(session_factory, monkeypatch):
+    monkeypatch.setattr(config, "REMINDER_AFTER_MINUTES", 30)
+    now = utcnow()
+    async with session_factory() as session:
+        # The customer said yes 10 minutes ago and the write never finished.
+        await add_conversation(session, "STUCK", now, minutes_old=40, replied_ago=10, state="writing")
+        # A write that started a minute ago is probably still running.
+        await add_conversation(session, "BUSY", now, minutes_old=40, replied_ago=1, state="writing")
+        await add_conversation(session, "WAITING", now, minutes_old=10, replied_ago=8, state="collecting")
+        await session.commit()
+
+    assert await jobs.send_reminders(session_factory, now=now) == 0     # "writing" is never reminded
+    assert await jobs.hand_over_interrupted_writes(session_factory, now=now) == 1
+    assert await jobs.hand_over_interrupted_writes(session_factory, now=now) == 0
+
+    rows = await conversations_by_awb(session_factory)
+    # No outcome: nobody knows yet whether the TMS applied the write.
+    assert (rows["STUCK"].state, rows["STUCK"].outcome) == ("handed_to_ops", None)
+    assert rows["BUSY"].state == "writing"
+    assert rows["WAITING"].state == "collecting"
+    assert await count(session_factory, Message, Message.conversation_id == "STUCK") == 1
+    async with session_factory() as session:
+        details = list(await session.scalars(
+            select(TimelineEvent.detail).where(TimelineEvent.type == "handed_to_ops")))
+    assert details == [{"reason": "write_interrupted"}]
+
+
+async def test_silence_job_leaves_a_conversation_alone_while_a_request_is_saving_it(session_factory, monkeypatch):
+    monkeypatch.setattr(config, "REMINDER_AFTER_MINUTES", 30)
+    monkeypatch.setattr(config, "HANDOFF_AFTER_MINUTES", 60)
+    now = utcnow()
+    async with session_factory() as session:
+        await add_conversation(session, "RACE", now, minutes_old=90, reminded_ago=50)
+        await session.commit()
+
+    # A customer's request closes the conversation but has not committed yet.
+    async with session_factory() as customer_request:
+        conversation = await customer_request.get(Conversation, "RACE")
+        conversation.state, conversation.outcome = "closed", "reattempt"
+        await customer_request.flush()
+
+        # The job runs in that same moment: the row is locked, so it is skipped
+        # and left alone. (Without the lock the job read the old state and
+        # its save then overwrote "closed" with "handed_to_ops".)
+        assert await jobs.hand_over_silent(session_factory, now=now) == 0
+        await customer_request.commit()
+
+    rows = await conversations_by_awb(session_factory)
+    assert (rows["RACE"].state, rows["RACE"].outcome) == ("closed", "reattempt")
+    assert await jobs.hand_over_silent(session_factory, now=now) == 0   # closed now: nothing to do
+
+
 # ---- scheduler -------------------------------------------------------------------
 
-async def test_scheduler_registers_the_three_jobs_and_survives_a_failing_job(monkeypatch):
+async def test_scheduler_registers_the_jobs_and_survives_a_failing_job(monkeypatch):
     monkeypatch.setattr(db, "SessionLocal", object())      # "a database is configured"; never used here
     jobs.start_scheduler()
     try:
         scheduled = {job.id: job for job in jobs._scheduler.get_jobs()}
-        assert set(scheduled) == {"poll_ndr", "send_reminders", "hand_over_silent"}
+        assert set(scheduled) == {"poll_ndr", "send_reminders", "hand_over_silent",
+                                  "hand_over_interrupted_writes"}
         assert all(job.max_instances == 1 and job.coalesce for job in scheduled.values())
+        # A run that fires late (busy event loop) must still run, not be skipped.
+        assert all(job.misfire_grace_time is None for job in scheduled.values())
         assert scheduled["poll_ndr"].trigger.interval == timedelta(seconds=config.POLL_INTERVAL_SECONDS)
     finally:
         jobs.stop_scheduler()
