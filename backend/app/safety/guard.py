@@ -2,8 +2,8 @@
 
 The client was billed by a brand after someone on the desk promised 10% off,
 so no outgoing message may mention a refund, a discount, a lower price, a
-waived charge, cashback, free delivery, money back, a coupon, an offer or
-compensation, in any of the four languages. The guard looks at vocabulary
+waived charge, cashback, free delivery, money back, a coupon, an offer,
+compensation or "you don't have to pay", in any of the four languages. The guard looks at vocabulary
 only; it does not try to tell "we will give a discount" from "we cannot give
 a discount". Declining such a request is therefore done with wording that
 avoids these words altogether (see the `no_promise` template). The templates
@@ -46,6 +46,10 @@ _LOWER_ROMAN = r"(?:reduc\w+|lower\w*|adjust\w*|decreas\w+|ghata\w*)"
 _WALLET_ROMAN = r"(?:wallet|account|khata|khate)"
 # "credit", "credits", "credited", but not "credit card" (a way to pay).
 _CREDIT_ROMAN = r"credit(?:s|ed)?\b(?!\s+cards?\b)"
+# What may follow "you don't have to pay" without it being a promise.
+_NOT_A_GIFT = r"(?!\s+(?:(?:in|by|with|any|the)\s+){0,2}(?:cash|courier|now|again|twice)\b)"
+# A sum of money: "Rs 100", "₹100", "100 rupees", "100/-".
+_SUM_ROMAN = rf"(?:{_RUPEES_ROMAN}\s*\d[\d,]*|\d[\d,]*\s*(?:/-|{_RUPEES_ROMAN}))"
 
 # Roman-script patterns (English and Hinglish). \b keeps a word from matching
 # inside another word, and \s* / [\s-]* allow "cash back" and "cash-back".
@@ -117,6 +121,29 @@ _ROMAN_PATTERNS = (
     # word and a wallet word with at most three words between them.
     rf"\b{_CREDIT_ROMAN}\s+(?:\w+\s+){{0,3}}{_WALLET_ROMAN}\b",
     rf"\b{_WALLET_ROMAN}\s+(?:\w+\s+){{0,3}}{_CREDIT_ROMAN}",
+
+    # --- "you don't have to pay"
+    # "You don't have to pay cash" is fine after a switch to online payment, and
+    # "... pay now / again / twice" is no gift either, so those are let through.
+    rf"(?:\bnot|n['’]?t)\s+(?:have|need|required)\s+to\s+pay\b{_NOT_A_GIFT}",
+    rf"\bno\s+need\s+(?:to\s+pay|for\s+(?:any\s+)?payment)\b{_NOT_A_GIFT}",
+    r"\bneedn['’]?t\s+pay\b",
+    r"\b(?:nothing\s+to\s+pay|pay\s+nothing)\b",
+    # "paise nahi lagenge", "paise bilkul nahi dene honge", "kuch nahi dena padega".
+    # Not after "cash": "cash paise nahi dene honge" is the online payment again.
+    rf"(?<!cash )\b(?:{_MONEY_ROMAN}|kuch|kuchh)\s+(?:(?:bhi|bilkul)\s+)?(?:nahi|nahin|nhi|nai)\s+"
+    r"(?:lag\w+|den[aei]\s+(?:ho|pad|par)\w*)",
+    r"(?<!cash )\bpayment\s+(?:nahi|nahin|nhi|nai)\s+karn[ai]\s+(?:ho|pad|par)\w*",
+    rf"(?<!cash )\b{_MONEY_ROMAN}\s+dene\s+ki\s+(?:koi\s+)?(?:zaroorat|zarurat|jarurat|jaroorat)\s+(?:nahi|nahin|nhi|nai)\b",
+
+    # --- "we will pay you"
+    r"\bpay(?:ing)?\s+(?:it\s+)?(?:you|u)\s+back\b",
+    r"\bwe\s*(?:will|shall|can|['’]ll)?\s+pay\s+(?:you|u)\b",
+    # "we will give you 100 rupees", "give you back Rs 100". Not "send you a link for Rs 1299".
+    rf"\b(?:give|pay|send|transfer)\s+(?:you|u)\s+(?:(?:back|extra|another|an?|flat)\s+)?{_SUM_ROMAN}",
+    # "aapko 100 rupaye denge", "hum 100 rupaye de denge", "aapko Rs 100 milenge". It has to
+    # start with "hum" or "aapko": "aap 1299 rupaye denge" means the customer pays.
+    rf"\b(?:hum|aapko)\s+(?:\w+\s+){{0,2}}{_SUM_ROMAN}\s+(?:de\s+)?(?:denge|dega|milenge|milega)\b",
 )
 
 # Hindi patterns. \b does not work reliably with Devanagari vowel signs, so
@@ -151,6 +178,15 @@ _HINDI_PATTERNS = (
     r"[ऑआओ]फर",                           # offer: ऑफर, आफर, ओफर
     r"मुआवज",                             # compensation
     r"हर्?जान",                            # हर्जाना = damages
+
+    # --- "you don't have to pay". Not after "cash" (नकद / कैश): that is the switch
+    # to online payment. The nukta is gone by now, so "पड़ेगा" is written "पडेगा".
+    rf"(?<!नकद )(?<!कैश )(?:{_MONEY_HINDI}|कुछ)\s*(?:(?:भी|बिल्कुल)\s+)?नही(?:ं|न्)?\s*(?:लगे|लगें|देन[ाेी]\s*(?:हो|पड))",
+    r"(?<!नकद )(?<!कैश )(?:भुगतान|पेमेंट)\s*नही(?:ं|न्)?\s*करन[ाी]\s*(?:हो|पड)",
+    rf"(?<!नकद )(?<!कैश ){_MONEY_HINDI}\s*देने\s*की\s*(?:कोई\s*)?जरूरत\s*नही",
+    # --- "we will give you 100 rupees". It has to start with हम or आपको:
+    # "आप 1299 रुपये देंगे" means the customer pays.
+    r"(?:हम|आपको)\s+(?:\S+\s+){0,2}₹?\s*\d[\d,]*\s*(?:रुप\S*\s+)?(?:दे\s+)?(?:देंगे|देगा|मिलेंगे|मिलेगा)",
 )
 
 # Tamil patterns, also plain "contains" checks. Loan words may end in "்" or
@@ -182,6 +218,13 @@ _TAMIL_PATTERNS = (
     r"கூப்பன்",
     r"வவுச்சர்",
     r"இழப்பீடு",                           # compensation
+
+    # --- "you don't have to pay": "பணம் செலுத்த வேண்டாம்", "பணம் கட்டத் தேவையில்லை",
+    # "எதுவும் கொடுக்க வேண்டியதில்லை". Not after "cash" (ரொக்க), as in Hindi.
+    r"(?<!ரொக்கப் )(?<!ரொக்க )(?:பணம்|பணத்தை|காசு|தொகை|எதுவும்|எதையும்)\s+(?:எதுவும்\s+)?"
+    r"(?:செலுத்த|கட்ட|கொடுக்க|தர)(?:த்)?\s*(?:வேண்டாம்|வேண்டிய|தேவை\s*இல்லை|தேவையில்லை)",
+    # --- "we will give you 100 rupees"
+    r"உங்களுக்கு\s+(?:\S+\s+)?₹?\s*\d[\d,]*\s*(?:ரூபாய்\s*)?(?:தரு|கொடுப்|கிடைக்)",
 )
 
 _BLOCKED = re.compile("|".join(_ROMAN_PATTERNS + _HINDI_PATTERNS + _TAMIL_PATTERNS))

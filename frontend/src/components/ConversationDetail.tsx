@@ -19,6 +19,7 @@ import { CollapseButton } from "./CollapseButton";
 import { InviteCustomer } from "./InviteCustomer";
 import { MessageBubble } from "./MessageBubble";
 import { PanelStatus } from "./PanelStatus";
+import { ResolveChat } from "./ResolveChat";
 import { PlainBadge, StateBadge, TakeoverBadge } from "./StateBadge";
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
@@ -95,8 +96,8 @@ function TmsWrites({ writes }: { writes: TmsWrite[] }) {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {writes.map((write, index) => (
-              <tr key={index} title={write.payload ? JSON.stringify(write.payload) : undefined}>
+            {writes.map((write) => (
+              <tr key={write.id} title={write.payload ? JSON.stringify(write.payload) : undefined}>
                 <td className="py-1.5 text-slate-900">{humanise(write.action)}</td>
                 <td className={`py-1.5 font-medium ${write.status === "failed" ? "text-rose-700" : write.status === "done" ? "text-emerald-700" : "text-amber-700"}`}>
                   {/* A symbol as well as colour, so the status does not rely on colour alone. */}
@@ -113,6 +114,9 @@ function TmsWrites({ writes }: { writes: TmsWrite[] }) {
     </div>
   );
 }
+
+/** The server's limit for one message (MAX_TEXT_LENGTH in backend/app/api/chat.py). */
+const MAX_MESSAGE_LENGTH = 2000;
 
 /** The message thread and the reply box (enabled only during takeover). */
 function Thread({ detail }: { detail: Detail }) {
@@ -178,6 +182,7 @@ function Thread({ detail }: { detail: Detail }) {
             placeholder={placeholder}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            maxLength={MAX_MESSAGE_LENGTH}
             disabled={!canReply}
           />
           <button
@@ -210,6 +215,10 @@ function Header({ detail }: { detail: Detail }) {
     },
   });
 
+  // After the agent gave up (handed_to_ops) it stays silent even if the chat is handed back,
+  // so that button would do nothing. The desk ends such a chat with ResolveChat instead.
+  const handBackIsUseless = conversation.human_takeover && conversation.state === "handed_to_ops";
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
       <div className="min-w-0">
@@ -227,17 +236,19 @@ function Header({ detail }: { detail: Detail }) {
         </div>
       </div>
       <div className="text-right">
-        <button
-          onClick={() => toggle.mutate()}
-          disabled={toggle.isPending || (conversation.opted_out && !conversation.human_takeover)}
-          className={
-            conversation.human_takeover
-              ? "rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-              : "rounded-md bg-orange-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-orange-700 disabled:opacity-50"
-          }
-        >
-          {toggle.isPending ? "Working…" : conversation.human_takeover ? "Hand back to agent" : "Take over"}
-        </button>
+        {!handBackIsUseless && (
+          <button
+            onClick={() => toggle.mutate()}
+            disabled={toggle.isPending || (conversation.opted_out && !conversation.human_takeover)}
+            className={
+              conversation.human_takeover
+                ? "rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                : "rounded-md bg-orange-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-orange-700 disabled:opacity-50"
+            }
+          >
+            {toggle.isPending ? "Working…" : conversation.human_takeover ? "Hand back to agent" : "Take over"}
+          </button>
+        )}
         {toggle.isError && <p className="mt-1 text-xs text-rose-700">{toggle.error.message}</p>}
       </div>
     </div>
@@ -273,10 +284,12 @@ export function ConversationDetail({ conversationId }: { conversationId: string 
   const detail = query.data;
   return (
     <section className={frame} aria-label="Selected conversation">
-      {/* The key resets the header, so a takeover error from one conversation never shows on another. */}
-      <Header key={detail.conversation.id} detail={detail} />
+      {/* The keys below differ from each other because React needs that among neighbours.
+          The key resets the header, so a takeover error from one conversation never shows on another. */}
+      <Header key={`header-${detail.conversation.id}`} detail={detail} />
       {/* The key resets the panel, so one customer's invite never shows under another. */}
-      <InviteCustomer key={detail.conversation.id} conversation={detail.conversation} />
+      <InviteCustomer key={`invite-${detail.conversation.id}`} conversation={detail.conversation} />
+      <ResolveChat key={`resolve-${detail.conversation.id}`} conversation={detail.conversation} />
       {/* Chat on the left, facts on the right; stacked on narrower screens. */}
       <div className={`grid min-h-0 flex-1 grid-cols-1 ${infoCollapsed ? "xl:grid-cols-[minmax(0,1fr)_3rem]" : "xl:grid-cols-[minmax(0,1fr)_24rem]"}`}>
         {/* The key resets the reply box, so a draft never lands in another customer's chat. */}

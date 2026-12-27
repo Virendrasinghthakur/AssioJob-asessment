@@ -26,9 +26,18 @@ const REASON_SLICES: Slice[] = [
   { key: "COD_NOT_READY", colour: "#ee7fac" },
 ];
 
-function MetricTile({ label, value, hint, wide = false }: { label: string; value: string; hint?: string; wide?: boolean }) {
+interface TileProps {
+  label: string;
+  value: string;
+  hint?: string;
+  /** How the number is worked out, shown when the pointer rests on the tile. */
+  explain?: string;
+  wide?: boolean;
+}
+
+function MetricTile({ label, value, hint, explain, wide = false }: TileProps) {
   return (
-    <div className={`flex flex-col justify-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 ${wide ? "col-span-2" : ""}`}>
+    <div title={explain} className={`flex flex-col justify-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 ${wide ? "col-span-2" : ""}`}>
       <div className="text-xs font-medium text-slate-500">{label}</div>
       <div className="flex flex-wrap items-baseline gap-x-2">
         <span className="text-xl font-semibold tabular-nums text-slate-900">{value}</span>
@@ -36,6 +45,11 @@ function MetricTile({ label, value, hint, wide = false }: { label: string; value
       </div>
     </div>
   );
+}
+
+/** "42 min", or a dash while there is nothing to measure. */
+function durationText(minutes: number | null): string {
+  return minutes === null ? "–" : duration(minutes);
 }
 
 /** Always two decimals, and never a bare zero: the AI cost is real, only very small. */
@@ -79,16 +93,40 @@ export function MetricsPanel({ filters, onFilter }: Props) {
       {!collapsed && (
         <div className="grid gap-2 xl:grid-cols-2">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <MetricTile label="Contacted" value={String(m.contacted)} hint={`of ${m.total}`} />
-            <MetricTile label="Resolved" value={String(m.resolved)} />
-            <MetricTile label="Rescued" value={`${m.rescued_pct.toFixed(1)}%`} hint={`${m.rescued} shipments`} />
+            <MetricTile
+              label="Contacted" value={String(m.contacted)} hint={`of ${m.chats_opened} chats`}
+              explain="The customer wrote at least once, or the desk prepared an invite with the chat link. Our own opening message does not count."
+            />
+            <MetricTile
+              label="Resolved" value={String(m.resolved)}
+              explain="New slot, new address, online payment or confirmed return, agreed with the agent or recorded by the desk."
+            />
+            <MetricTile
+              label="Rescued" value={`${m.rescued_pct.toFixed(1)}%`} hint={`${m.rescued} shipments`}
+              explain="Share of contacted chats where the parcel will still be delivered: new slot, new address or online payment."
+            />
             <MetricTile label="Opted out" value={String(m.opted_out)} />
             <MetricTile
-              label="Median resolve time"
-              value={m.median_minutes_to_resolve === null ? "–" : duration(m.median_minutes_to_resolve)}
+              label="Median resolve time" value={durationText(m.median_minutes_to_resolve)}
+              explain="From opening the chat to the customer's answer, for resolved chats."
             />
-            <MetricTile label="Handed to ops" value={String(m.handed_to_ops)} />
-            <MetricTile wide label="Cost per rescued shipment" value={costText(m.cost_per_rescued_inr)} hint="target under ₹10" />
+            <MetricTile
+              label="Needs a person" value={String(m.handed_to_ops)}
+              explain="The agent gave up, or somebody on the desk has the chat. Opted-out customers are left out."
+            />
+            <MetricTile
+              wide label="Cost per rescued shipment" value={costText(m.cost_per_rescued_inr)} hint="target under ₹10"
+              explain="Channel fee for each contacted chat plus the cost of every AI call, divided by rescued shipments."
+            />
+            <MetricTile
+              wide label="Chat opened within 30 min of the failed attempt"
+              value={m.opened_within_30_min_pct === null ? "–" : `${m.opened_within_30_min_pct.toFixed(1)}%`}
+              explain="Only shipments where the courier's time is known. It shows how fast we opened the chat, not that the customer saw it."
+            />
+            <MetricTile
+              wide label="Median time from failed attempt to chat" value={durationText(m.median_minutes_to_open)}
+              explain="Only shipments where the courier's time is known. It does not prove that the customer saw the chat."
+            />
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
             <DonutChart

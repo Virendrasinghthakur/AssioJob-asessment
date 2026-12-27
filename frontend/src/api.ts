@@ -1,6 +1,7 @@
 // Typed helpers for the backend HTTP API.
 // Field names follow docs/contracts.md ("HTTP API for the frontend") exactly.
 
+import { apiBaseProblem } from "./apiBaseCheck";
 import * as mock from "./mock";
 
 // ---------- Types from the contract ----------
@@ -32,6 +33,10 @@ export type Outcome =
   | "opt_out"
   | "close_politely"
   | "no_reply";
+
+/** What the desk may record when it finishes a chat. Not opt_out: only the customer's STOP does that. */
+export const DESK_OUTCOMES = ["reattempt", "address_update", "prepaid", "rto", "no_reply", "close_politely"] as const;
+export type DeskOutcome = (typeof DESK_OUTCOMES)[number];
 
 export type ReasonCode =
   | "CUSTOMER_NOT_REACHABLE"
@@ -103,6 +108,7 @@ export interface TimelineEvent {
 }
 
 export interface TmsWrite {
+  id: string;
   action: string; // reattempt | address | payment-mode | rto | opt-out
   status: string; // pending | done | failed
   payload: Record<string, unknown> | null;
@@ -144,13 +150,16 @@ export interface ConversationDetail {
 
 export interface Metrics {
   total: number;
-  contacted: number;
+  chats_opened: number; // same as total: every chat that was not superseded
+  contacted: number; // the customer wrote, or the desk prepared an invite
   resolved: number;
   rescued: number;
   rescued_pct: number; // 0 to 100
   handed_to_ops: number;
   opted_out: number;
   median_minutes_to_resolve: number | null;
+  median_minutes_to_open: number | null; // from the failed delivery attempt to our chat
+  opened_within_30_min_pct: number | null;
   by_outcome: Record<string, number>;
   by_reason: Record<string, number>;
   cost_per_rescued_inr: number | null;
@@ -200,21 +209,16 @@ export interface ListFilters {
 
 // ---------- Fetch plumbing ----------
 
-// Vite copies VITE_API_BASE into the bundle when it builds, so a build made without it would
-// call localhost from every visitor's browser and only ever show "the server is not responding".
-// Stop a production bundle at start-up instead, with the reason in the browser console.
-// (`npm run dev` is not a production build and keeps the localhost default.)
-if (import.meta.env.PROD && !import.meta.env.VITE_API_BASE) {
-  throw new Error(
-    "VITE_API_BASE was not set when this site was built. Set it to the public URL of the API " +
-      '(or to "mock" for sample data) and build the site again.',
-  );
-}
+// Vite copies VITE_API_BASE into the bundle when it builds. vite.config.ts refuses to build a
+// public site with a missing or unusable address; if one is served all the same, main.tsx shows
+// this reason instead of the app. (`npm run dev` is not checked and defaults to localhost.)
+export const SETUP_PROBLEM = import.meta.env.PROD ? apiBaseProblem(import.meta.env.VITE_API_BASE) : null;
 
-export const API_BASE: string = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/$/, "");
+export const API_BASE: string = (import.meta.env.VITE_API_BASE || "http://localhost:8000").trim().replace(/\/$/, "");
 
-// "mock" means: no backend, serve sample data from src/mock.ts.
-export const IS_MOCK = API_BASE === "mock";
+// "mock" means: no backend, serve sample data from src/mock.ts. Development only: in a
+// production bundle this is always false, so the live site can never show sample data.
+export const IS_MOCK = import.meta.env.DEV && API_BASE === "mock";
 
 export class ApiError extends Error {
   status: number; // 0 = the server could not be reached at all
@@ -246,6 +250,8 @@ async function request<T>(method: "GET" | "POST" | "PUT", path: string, body?: u
     try {
       const data = await response.json();
       if (typeof data?.detail === "string") message = data.detail;
+      // A request of the wrong shape is refused by the framework itself, with a list of problems.
+      else if (typeof data?.detail?.[0]?.msg === "string") message = data.detail[0].msg;
     } catch {
       /* body was not JSON */
     }
@@ -301,6 +307,12 @@ export function takeOver(id: string): Promise<ConversationSummary> {
 export function release(id: string): Promise<ConversationSummary> {
   if (IS_MOCK) return mock.setTakeover(id, false);
   return request("POST", `/api/ops/conversations/${id}/release`);
+}
+
+/** Closes a chat the desk has finished. Records the outcome only; nothing is written to the TMS. */
+export function resolveConversation(id: string, outcome: DeskOutcome, note: string): Promise<ConversationSummary> {
+  if (IS_MOCK) return mock.resolveConversation(id, outcome, note);
+  return request("POST", `/api/ops/conversations/${id}/resolve`, { outcome, note: note || null });
 }
 
 export function sendOpsMessage(id: string, text: string): Promise<Message> {

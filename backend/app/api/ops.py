@@ -21,7 +21,7 @@ from app import config, events
 from app.agent import machine, templates
 from app.api.chat import MessageRequest, clean_text, load_conversation, load_messages, sse_response, without_nul
 from app.db import get_session
-from app.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent, TmsWrite
+from app.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent, TmsWrite, utcnow
 from app.safety import guard, pii
 from app.tms.client import TMSError, TMSUnavailable, get_client
 
@@ -36,6 +36,11 @@ SIMULATE_LANGUAGES = ("en", "hi", "ta")                           # what the TMS
 TONES = ("friendly", "formal")
 ACTIONS = ("reattempt", "address_update", "prepaid", "rto")
 LANGUAGES = ("en", "hinglish", "hi", "ta")
+# What a person on the desk may record when they finish a chat. `opt_out` is missing on
+# purpose: only the customer's own STOP opts them out, and that also writes to the TMS.
+DESK_OUTCOMES = ("reattempt", "address_update", "prepaid", "rto", "no_reply", "close_politely")
+MAX_NOTE_LENGTH = 500
+OPEN_QUICKLY_MINUTES = 30               # the client's target: reach the customer within 30 minutes
 MAX_PER_PAGE = 100
 LAST_MESSAGE_PREVIEW_LENGTH = 200       # the list shows one line per conversation, not whole messages
 
@@ -55,6 +60,11 @@ class BrandConfigRequest(BaseModel):
     tone: str
     allowed_actions: list[str]
     languages: list[str]
+
+
+class ResolveRequest(BaseModel):
+    outcome: str
+    note: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +350,8 @@ async def send_ops_message(conversation_id: str, body: MessageRequest,
     except guard.PromiseViolation:
         raise HTTPException(
             status_code=422,
-            detail="Not sent: messages must not mention refunds, discounts, cashback, offers or compensation",
+            detail="Messages must not mention refunds, discounts, cashback, offers or compensation, "
+                   "or say that the customer does not have to pay",
         )
 
     message = Message(conversation_id=conversation.id, sender="ops", text=text)
@@ -350,6 +361,60 @@ async def send_ops_message(conversation_id: str, body: MessageRequest,
     await session.commit()
     events.publish_conversation_changed(conversation.id, [message])     # reaches the customer's open chat
     return events.message_dict(message)
+
+
+def _timeline_note(note: str, shipment: Shipment) -> dict:
+    """The part of the `ops_resolved` detail that comes from the desk's free note.
+
+    The timeline holds no personal data. Details we know are masked. If what is left
+    may still name somebody, the text is dropped and we only say that there was a note.
+    """
+    if not note:
+        return {}
+    known = {"name": shipment.customer_name, "phone": shipment.customer_phone, "line1": shipment.address_line1,
+             "landmark": shipment.landmark, "pincode": shipment.pincode}
+    masked, _ = pii.mask_text(note, known)
+    return {"note_withheld": True} if pii.still_looks_personal(masked) else {"note": masked}
+
+
+@router.post("/conversations/{conversation_id}/resolve")
+async def resolve(conversation_id: str, body: ResolveRequest, session: AsyncSession = Depends(get_session)) -> dict:
+    """The desk finishes a chat and records how it ended.
+
+    This only RECORDS what the person did. It never writes to the TMS: the desk
+    makes the change there first.
+    """
+    if body.outcome not in DESK_OUTCOMES:
+        raise HTTPException(status_code=422, detail=f"outcome must be one of: {', '.join(DESK_OUTCOMES)}")
+    note = without_nul(body.note or "").strip()
+    if len(note) > MAX_NOTE_LENGTH:
+        raise HTTPException(status_code=422, detail=f"The note is longer than {MAX_NOTE_LENGTH} characters")
+
+    conversation = await load_conversation(session, conversation_id)
+    # Lock the row and read it again, so two clicks (or a STOP arriving now) cannot both
+    # act on what the chat looked like a moment ago.
+    await session.refresh(conversation, with_for_update=True)
+    if conversation.opted_out:
+        raise HTTPException(status_code=409, detail="This customer has opted out, so the chat has already ended")
+    if conversation.state == "closed":      # a superseded conversation is always closed too
+        raise HTTPException(status_code=409, detail="This conversation is already closed")
+    if conversation.state == "writing":
+        raise HTTPException(status_code=409, detail="A change is being written to the TMS, please wait a moment and try again")
+    if not (conversation.human_takeover or conversation.state == "handed_to_ops"):
+        raise HTTPException(status_code=409, detail="Take over the conversation before recording an outcome")
+
+    shipment = await session.get(Shipment, conversation.awb)
+    conversation.state = "closed"
+    conversation.outcome = body.outcome
+    conversation.resolved_at = utcnow()
+    conversation.pending = {}
+    conversation.human_takeover = False
+    session.add(TimelineEvent(awb=conversation.awb, type="ops_resolved",
+                              detail={"outcome": body.outcome, **_timeline_note(note, shipment)}))
+    await session.commit()
+    events.publish_conversation_changed(conversation.id)
+    summary, _ = await _load_summary(session, conversation_id)
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +432,31 @@ def _not_superseded():
     return Conversation.outcome.is_distinct_from("superseded")
 
 
+def _contacted():
+    """The customer wrote at least once, or the desk prepared an invite with the chat link.
+
+    Our own opening message does not count: it is created with the conversation,
+    and nobody may ever have opened the link. Timeline rows are keyed by AWB, so the
+    invite stores the conversation id in its detail; an invite for an earlier
+    conversation of the same shipment does not count for this one.
+    """
+    customer_wrote = (
+        select(Message.id)
+        .where(Message.conversation_id == Conversation.id, Message.sender == "customer")
+        .exists()
+    )
+    invited = (
+        select(TimelineEvent.id)
+        .where(
+            TimelineEvent.awb == Conversation.awb,
+            TimelineEvent.type == "chat_invite_prepared",
+            TimelineEvent.detail["conversation_id"].as_string() == Conversation.id,
+        )
+        .exists()
+    )
+    return or_(customer_wrote, invited)
+
+
 def _count_conversations(*conditions):
     """A scalar subquery: how many conversations match the conditions."""
     return select(func.count()).select_from(Conversation).where(*conditions).scalar_subquery()
@@ -374,16 +464,11 @@ def _count_conversations(*conditions):
 
 def _totals_query():
     """All the single numbers in one statement (one round trip to the database)."""
-    contacted = (
-        select(func.count(func.distinct(Message.conversation_id)))
-        .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(Message.sender == "agent", _not_superseded())
-        .scalar_subquery()
-    )
     llm_calls = (
         select(func.count())
         .select_from(TimelineEvent)
-        .where(TimelineEvent.type == "llm_fallback_used")
+        # A failed call was still made (and may be billed), so it counts too.
+        .where(TimelineEvent.type.in_(("llm_fallback_used", "llm_fallback_failed")))
         .scalar_subquery()
     )
     # percentile_cont(0.5) is Postgres's median. "epoch" turns the time difference into seconds.
@@ -395,7 +480,10 @@ def _totals_query():
     )
     return select(
         _count_conversations(_not_superseded()).label("total"),
-        contacted.label("contacted"),
+        _count_conversations(_not_superseded(), _contacted()).label("contacted"),
+        # Only contacted chats, so that rescued_pct can never pass 100. A chat the desk
+        # settled by phone, with no customer message and no invite, is rescued but not contacted.
+        _count_conversations(Conversation.outcome.in_(RESCUED_OUTCOMES), _contacted()).label("rescued_contacted"),
         _count_conversations(_needs_person()).label("handed_to_ops"),
         _count_conversations(Conversation.opted_out.is_(True)).label("opted_out"),
         llm_calls.label("llm_calls"),
@@ -403,8 +491,31 @@ def _totals_query():
     )
 
 
+def _opening_speed_query():
+    """How long after the failed delivery attempt the chat was opened: median, and how many were quick.
+
+    Only rows that have both times count. The shipment row holds the latest attempt of
+    its AWB, so a chat older than that attempt belongs to an earlier one and is left out.
+    """
+    seconds_to_open = func.extract("epoch", Conversation.created_at - Shipment.attempted_at)
+    return (
+        select(
+            func.count().label("measured"),
+            func.count().filter(seconds_to_open <= OPEN_QUICKLY_MINUTES * 60).label("quick"),
+            func.percentile_cont(0.5).within_group(seconds_to_open).label("median_seconds"),
+        )
+        .select_from(Conversation)
+        .join(Shipment, Shipment.awb == Conversation.awb)
+        .where(_not_superseded(), Conversation.created_at >= Shipment.attempted_at)     # NULL never matches
+    )
+
+
+def _minutes(seconds) -> float | None:
+    return round(float(seconds) / 60, 1) if seconds is not None else None
+
+
 def _cost_per_rescued(contacted: int, llm_calls: int, rescued: int) -> float | None:
-    """Rupees spent (channel fee per conversation + LLM calls) per rescued parcel."""
+    """Rupees spent (channel fee per contacted chat + LLM calls) per rescued parcel."""
     if rescued == 0:
         return None
     spent = contacted * config.CHANNEL_COST_PER_CONVERSATION_INR + llm_calls * config.LLM_COST_PER_CALL_INR
@@ -414,6 +525,7 @@ def _cost_per_rescued(contacted: int, llm_calls: int, rescued: int) -> float | N
 @router.get("/metrics")
 async def metrics(session: AsyncSession = Depends(get_session)) -> dict:
     totals = (await session.execute(_totals_query())).one()
+    opening = (await session.execute(_opening_speed_query())).one()
 
     outcome_rows = await session.execute(
         select(Conversation.outcome, func.count())
@@ -434,16 +546,18 @@ async def metrics(session: AsyncSession = Depends(get_session)) -> dict:
     resolved = sum(by_outcome.get(outcome, 0) for outcome in RESOLVED_OUTCOMES)
     rescued = sum(by_outcome.get(outcome, 0) for outcome in RESCUED_OUTCOMES)
     contacted = totals.contacted
-    median = totals.median_seconds
     return {
         "total": totals.total,
+        "chats_opened": totals.total,       # the same number under a name that says what it is
         "contacted": contacted,
         "resolved": resolved,
         "rescued": rescued,
-        "rescued_pct": round(100 * rescued / contacted, 1) if contacted else 0,
+        "rescued_pct": round(100 * totals.rescued_contacted / contacted, 1) if contacted else 0,
         "handed_to_ops": totals.handed_to_ops,
         "opted_out": totals.opted_out,
-        "median_minutes_to_resolve": round(float(median) / 60, 1) if median is not None else None,
+        "median_minutes_to_resolve": _minutes(totals.median_seconds),
+        "median_minutes_to_open": _minutes(opening.median_seconds),
+        "opened_within_30_min_pct": round(100 * opening.quick / opening.measured, 1) if opening.measured else None,
         "by_outcome": by_outcome,
         "by_reason": by_reason,
         "cost_per_rescued_inr": _cost_per_rescued(contacted, totals.llm_calls, rescued),
@@ -487,7 +601,8 @@ async def prepare_invite(conversation_id: str, session: AsyncSession = Depends(g
     # but its letters could match one by accident.
     guard.check_outgoing(templates.render("chat_invite", conversation.language, brand=brand, link=""))
 
-    session.add(TimelineEvent(awb=conversation.awb, type="chat_invite_prepared", detail={}))
+    session.add(TimelineEvent(awb=conversation.awb, type="chat_invite_prepared",
+                              detail={"conversation_id": conversation.id}))       # the metrics need to know which chat
     await session.commit()
     events.publish_conversation_changed(conversation.id)
     return {"text": text, "link": link}
@@ -546,8 +661,9 @@ def _brand_config_dict(row: BrandConfig) -> dict:
 def _check_brand_config(body: BrandConfigRequest) -> None:
     if body.tone not in TONES:
         raise HTTPException(status_code=422, detail=f"tone must be one of: {', '.join(TONES)}")
-    if not set(body.allowed_actions) <= set(ACTIONS):
-        raise HTTPException(status_code=422, detail=f"allowed_actions may only contain: {', '.join(ACTIONS)}")
+    # With no action at all the agent could talk but never fix a delivery, so an empty list is refused.
+    if not body.allowed_actions or not set(body.allowed_actions) <= set(ACTIONS):
+        raise HTTPException(status_code=422, detail=f"allowed_actions needs at least one of: {', '.join(ACTIONS)}")
     if not body.languages or not set(body.languages) <= set(LANGUAGES):
         raise HTTPException(status_code=422, detail=f"languages needs at least one of: {', '.join(LANGUAGES)}")
 

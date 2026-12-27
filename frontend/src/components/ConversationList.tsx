@@ -14,9 +14,12 @@ const TABS: { view: ListView | undefined; label: string }[] = [
 
 const INPUT = "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-800 placeholder:text-slate-400";
 
-/** A conversation needs a person when the agent gave up on it or someone on the desk already owns it. */
+/**
+ * A conversation needs a person when the agent gave up on it or someone on the desk already owns it.
+ * Never after an opt-out: nobody may write to that customer. The server's "Needs a person" tab agrees.
+ */
 export function needsHuman(c: ConversationSummary): boolean {
-  return c.state === "handed_to_ops" || c.human_takeover;
+  return !c.opted_out && (c.state === "handed_to_ops" || c.human_takeover);
 }
 
 function Filters({ filters, onChange }: { filters: ListFilters; onChange: (next: ListFilters) => void }) {

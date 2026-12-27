@@ -3,6 +3,8 @@ import { useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, eventsUrl, getChat, sendChatMessage, type ChatView, type Message } from "../api";
 import { useEventSource } from "../useEventSource";
+import { usePageTitle } from "../usePageTitle";
+import { CHAT_TEXT, HTML_LANG } from "../chatText";
 import { MessageBubble } from "../components/MessageBubble";
 import { mergeMessages, newPending, withPending, type PendingMessage } from "../messageOrder";
 import { PanelStatus } from "../components/PanelStatus";
@@ -14,6 +16,7 @@ export default function CustomerChat() {
   const { conversationId = "" } = useParams();
   const queryClient = useQueryClient();
   const chatKey = ["chat", conversationId];
+  usePageTitle("Your delivery | Dellivery");
 
   // A reload may have started before the newest reply was saved. Merging keeps that reply on
   // screen, where replacing the list would make it vanish until the next reload.
@@ -32,8 +35,9 @@ export default function CustomerChat() {
   };
 
   // Messages from the support team and the reminder arrive on the event stream.
+  // Only once the chat has loaded: with a wrong link the stream would be refused again and again.
   useEventSource<Message>(
-    eventsUrl(`/api/chat/${conversationId}/events`),
+    chat.data ? eventsUrl(`/api/chat/${conversationId}/events`) : null,
     "message",
     (message) => {
       addMessages([message]);
@@ -100,21 +104,25 @@ export default function CustomerChat() {
   const agentAnswers = state === "opened" || state === "collecting" || state === "awaiting_confirmation";
   const quickReplies = send.isPending ? [] : (chat.data?.quick_replies ?? []);
 
-  // A 422 means the server refused the text itself (too long, for example). Trying again
-  // with the same text cannot work, so show the server's reason instead of "try again".
-  let sendError = "Message not sent. Please try again.";
-  if (send.error instanceof ApiError && send.error.status === 422) sendError = `Message not sent. ${send.error.message}.`;
+  // The words around the chat follow the customer's language, as the agent does. English until it is known.
+  const language = chat.data?.language ?? "en";
+  const words = CHAT_TEXT[language] ?? CHAT_TEXT.en;
+  const sendStatus = send.error instanceof ApiError ? send.error.status : 0;
+  let sendError = words.notSent;
+  // 422: the server refused the text itself. The input is never empty, so it is too long.
+  if (sendStatus === 422) sendError = words.tooLong;
+  if (sendStatus === 429) sendError = words.tooMany;
 
   return (
     // h-dvh follows the visible height on phones, so the input stays above the on-screen keyboard.
-    <div className="mx-auto flex h-dvh max-w-md flex-col bg-[#ece5dd] shadow-lg">
+    <div lang={HTML_LANG[language]} className="mx-auto flex h-dvh max-w-md flex-col bg-[#ece5dd] shadow-lg">
       <header className="flex items-center gap-3 bg-teal-700 px-4 py-3 text-white">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/20 text-lg font-semibold" aria-hidden>
           D
         </div>
         <div className="min-w-0">
           <div className="truncate font-semibold">{chat.data?.brand ?? "Your order"}</div>
-          <div className="text-xs text-teal-100">Delivered by Dellivery</div>
+          <div className="text-xs text-teal-100">{words.deliveredBy}</div>
         </div>
       </header>
 
@@ -125,10 +133,10 @@ export default function CustomerChat() {
           </div>
         )}
         {withPending(messages, pending).map(({ key, message, sending }) => (
-          <MessageBubble key={key} message={message} pending={sending} rightSide="customer" />
+          <MessageBubble key={key} message={message} pending={sending} rightSide="customer" sendingText={words.sending} opsLabel={words.supportTeam} />
         ))}
         {send.isPending && agentAnswers && (
-          <div className="flex w-fit gap-1 rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3" role="status" aria-label="Writing a reply">
+          <div className="flex w-fit gap-1 rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3" role="status" aria-label={words.writing}>
             {[0, 150, 300].map((delay) => (
               <span key={delay} className="h-2 w-2 animate-bounce rounded-full bg-slate-400 motion-reduce:animate-none" style={{ animationDelay: `${delay}ms` }} />
             ))}
@@ -138,14 +146,12 @@ export default function CustomerChat() {
 
       {ended && (
         <div className="bg-slate-200 px-4 py-2 text-center text-xs text-slate-700" role="status">
-          {optedOut
-            ? "This conversation has ended. You will not receive any more messages."
-            : "This conversation has ended. Thank you."}
+          {optedOut ? words.endedOptedOut : words.ended}
         </div>
       )}
 
       {quickReplies.length > 0 && (
-        <div className="flex flex-wrap justify-end gap-2 px-3 pb-2" aria-label="Quick replies">
+        <div className="flex flex-wrap justify-end gap-2 px-3 pb-2" aria-label={words.quickReplies}>
           {quickReplies.map((reply) => (
             <button
               key={reply}
@@ -162,9 +168,9 @@ export default function CustomerChat() {
         {send.isError && <p className="mb-1 px-2 text-xs text-rose-700">{sendError}</p>}
         <div className="flex items-center gap-2">
           <input
-            aria-label="Message"
+            aria-label={words.message}
             className="min-w-0 flex-1 rounded-full border border-slate-300 bg-white px-4 py-2.5 text-[15px] disabled:bg-slate-200 disabled:text-slate-500"
-            placeholder={optedOut ? "Messaging is turned off" : "Type a message"}
+            placeholder={optedOut ? words.turnedOff : words.placeholder}
             value={text}
             onChange={(e) => setText(e.target.value)}
             maxLength={MAX_MESSAGE_LENGTH}
@@ -173,7 +179,7 @@ export default function CustomerChat() {
           />
           <button
             type="submit"
-            aria-label="Send"
+            aria-label={words.send}
             disabled={!chat.data || optedOut || !text.trim() || send.isPending}
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-teal-700 text-white disabled:opacity-40"
           >

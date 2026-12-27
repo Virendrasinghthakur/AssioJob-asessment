@@ -43,8 +43,9 @@ SEED = [
 async def seed(session_factory) -> None:
     """Six conversations, all created at T0.
 
-    c1 to c5 each have one agent message; c1 also has an earlier customer
-    message. c6 has no message at all and is under human takeover. c5 opted out.
+    c1 to c5 each have one agent message; c1, c2, c3 and c5 also have an earlier
+    customer message. c4 never answered. c6 has no message at all and is under human
+    takeover. c5 opted out.
     Three LLM fallback calls were made in total.
     """
     async with session_factory() as session:
@@ -59,8 +60,8 @@ async def seed(session_factory) -> None:
                 resolved_at=minutes(resolved) if resolved is not None else None,
             ))
             await session.flush()
-            if cid == "c1":
-                session.add(Message(conversation_id=cid, sender="customer", text="tomorrow", created_at=minutes(5)))
+            if cid in ("c1", "c2", "c3", "c5"):
+                session.add(Message(conversation_id=cid, sender="customer", text="tomorrow", created_at=T0))
                 await session.flush()   # keeps the message ids in time order
             if last is not None:
                 session.add(Message(conversation_id=cid, sender="agent", text=f"last of {cid}", created_at=minutes(last)))
@@ -140,24 +141,28 @@ async def test_metrics_empty_then_hand_checked_numbers(session_factory, monkeypa
     async with api_client(make_app(session_factory, ops.router)) as http:
         empty = (await http.get("/api/ops/metrics")).json()
         assert empty == {
-            "total": 0, "contacted": 0, "resolved": 0, "rescued": 0, "rescued_pct": 0,
+            "total": 0, "chats_opened": 0, "contacted": 0, "resolved": 0, "rescued": 0, "rescued_pct": 0,
             "handed_to_ops": 0, "opted_out": 0, "median_minutes_to_resolve": None,
+            "median_minutes_to_open": None, "opened_within_30_min_pct": None,
             "by_outcome": {}, "by_reason": {}, "cost_per_rescued_inr": None,
         }
 
         await seed(session_factory)
         assert (await http.get("/api/ops/metrics")).json() == {
             "total": 6,
-            "contacted": 5,                     # c6 never got a message
+            "chats_opened": 6,
+            "contacted": 4,                     # c4 only got our opening message, c6 not even that
             "resolved": 3,                      # c1, c2, c3
             "rescued": 2,                       # c1 (reattempt), c2 (address_update)
-            "rescued_pct": 40.0,                # 2 of 5
+            "rescued_pct": 50.0,                # 2 of 4
             "handed_to_ops": 2,                 # c4 by state, c6 by takeover
             "opted_out": 1,                     # c5
             "median_minutes_to_resolve": 20.0,  # median of 10, 20, 60; c5's opt-out does not count
+            "median_minutes_to_open": None,     # no shipment here knows when the courier tried
+            "opened_within_30_min_pct": None,
             "by_outcome": {"reattempt": 1, "address_update": 1, "rto": 1, "opt_out": 1},
             "by_reason": {"CUSTOMER_NOT_REACHABLE": 3, "ADDRESS_ISSUE": 1, "CUSTOMER_REFUSED": 1, "COD_NOT_READY": 1},
-            "cost_per_rescued_inr": 4.5,        # (5 x 1.5 + 3 x 0.5) / 2
+            "cost_per_rescued_inr": 3.75,       # (4 x 1.5 + 3 x 0.5) / 2
         }
         before = (await http.get("/api/ops/metrics")).json()
 
@@ -172,7 +177,107 @@ async def test_metrics_empty_then_hand_checked_numbers(session_factory, monkeypa
             await session.commit()
         after = (await http.get("/api/ops/metrics")).json()
         assert after["by_outcome"] == {**before["by_outcome"], "superseded": 1}
-        assert {**after, "by_outcome": before["by_outcome"]} == before     # total 6, contacted 5, rescued 40 %
+        assert {**after, "by_outcome": before["by_outcome"]} == before     # total 6, contacted 4, rescued 50 %
+
+
+async def test_contacted_needs_a_customer_message_or_an_invite(session_factory, monkeypatch):
+    monkeypatch.setattr(config, "CHANNEL_COST_PER_CONVERSATION_INR", 1.0)
+    monkeypatch.setattr(config, "LLM_COST_PER_CALL_INR", 0.5)
+    await seed(session_factory)
+    async with api_client(make_app(session_factory, ops.router)) as http:
+        # An invite reaches c4, twice; it is still one contacted chat.
+        await http.post("/api/ops/conversations/c4/invite")
+        await http.post("/api/ops/conversations/c4/invite")
+        assert (await http.get("/api/ops/metrics")).json()["contacted"] == 5
+
+        # A second chat for the shipment of c4: the invite belonged to c4, not to this one.
+        async with session_factory() as session:
+            session.add(Conversation(id="c7", awb="DLVB0004", state="opened", language="en",
+                                     tms_api_key="k", created_at=minutes(40)))
+            session.add(TimelineEvent(awb="DLVB0004", type="llm_fallback_failed", detail={}))
+            await session.commit()
+        numbers = (await http.get("/api/ops/metrics")).json()
+        assert (numbers["chats_opened"], numbers["contacted"]) == (7, 5)
+        assert numbers["cost_per_rescued_inr"] == 3.5       # (5 x 1 + 4 x 0.5) / 2: the failed LLM call counts
+
+        # The desk settled c6 by phone: rescued, but the chat never contacted anybody.
+        # Without a limit five such chats would push the percentage over 100.
+        assert (await http.post("/api/ops/conversations/c6/resolve", json={"outcome": "prepaid"})).status_code == 200
+        numbers = (await http.get("/api/ops/metrics")).json()
+        assert (numbers["rescued"], numbers["contacted"], numbers["rescued_pct"]) == (3, 5, 40.0)
+
+
+async def test_time_from_failed_attempt_to_open_chat(session_factory):
+    await seed(session_factory)     # every chat was opened at T0
+    async with session_factory() as session:
+        # c1 after 10 minutes, c2 after exactly 30, c3 after 2 hours. c4's shipment has been attempted
+        # again since the chat was opened, so its time says nothing. c5 and c6 have no time.
+        for number, attempted_at in ((1, minutes(-10)), (2, minutes(-30)), (3, minutes(-120)), (4, minutes(15))):
+            (await session.get(Shipment, f"DLVB000{number}")).attempted_at = attempted_at
+        await session.commit()
+    async with api_client(make_app(session_factory, ops.router)) as http:
+        numbers = (await http.get("/api/ops/metrics")).json()
+    assert numbers["median_minutes_to_open"] == 30.0
+    assert numbers["opened_within_30_min_pct"] == 66.7
+
+
+async def test_desk_records_an_outcome_and_closes_the_chat(session_factory):
+    await seed(session_factory)
+    console = events.subscribe("ops")
+    try:
+        async with api_client(make_app(session_factory, ops.router)) as http:
+            async def resolve(cid, outcome="reattempt", **more):
+                return await http.post(f"/api/ops/conversations/{cid}/resolve", json={"outcome": outcome, **more})
+
+            # c4 was handed to the desk (nobody pressed Take over), c6 is under takeover.
+            done = await resolve("c4", note="Called back, +91 90000 00000, comes on Monday")
+            assert done.status_code == 200
+            assert set(done.json()) == SUMMARY_KEYS
+            assert (done.json()["state"], done.json()["outcome"]) == ("closed", "reattempt")
+            assert done.json()["resolved_at"] is not None
+            assert console.get_nowait() == ("conversation", {"id": "c4"})
+            taken_over = await resolve("c6", "no_reply")
+            assert (taken_over.json()["state"], taken_over.json()["human_takeover"]) == ("closed", False)
+
+            assert await ids(http, "?view=needs_person") == []
+            assert "c4" in await ids(http, "?view=rescued")     # a fix made by the desk is a rescue too
+
+            # Refused: already closed, opted out, and unknown.
+            for cid, status in (("c4", 409), ("c5", 409), ("nope", 404)):
+                refused = await resolve(cid)
+                assert refused.status_code == status and isinstance(refused.json()["detail"], str)
+
+            # Refused: nobody has the chat, a superseded one, and one with a write in progress.
+            for state, outcome, takeover in (("collecting", None, False), ("closed", "superseded", True), ("writing", None, True)):
+                async with session_factory() as session:
+                    row = await session.get(Conversation, "c6")
+                    row.state, row.outcome, row.human_takeover = state, outcome, takeover
+                    await session.commit()
+                assert (await resolve("c6")).status_code == 409
+
+            # Bad input is checked first and explained in one sentence.
+            for body in ({"outcome": "opt_out"}, {"outcome": "refund"}, {"outcome": "rto", "note": "x" * 501}):
+                bad = await http.post("/api/ops/conversations/c6/resolve", json=body)
+                assert bad.status_code == 422 and isinstance(bad.json()["detail"], str)
+    finally:
+        events.unsubscribe("ops", console)
+
+    async with session_factory() as session:
+        assert (await session.get(Conversation, "c4")).pending == {}
+        assert list(await session.scalars(select(TmsWrite))) == []      # recording is not writing
+        details = list(await session.scalars(
+            select(TimelineEvent.detail).where(TimelineEvent.type == "ops_resolved").order_by(TimelineEvent.id)))
+    assert details[0]["outcome"] == "reattempt" and "90000" not in str(details[0])
+    assert details[1] == {"outcome": "no_reply"}
+
+
+def test_desk_note_is_masked_or_left_out():
+    shipment = Shipment(customer_name="Ravi Kumar", customer_phone=PHONE, address_line1=ADDRESS)
+    assert ops._timeline_note("", shipment) == {}
+    assert ops._timeline_note("booked for monday", shipment) == {"note": "booked for monday"}
+    assert "Ravi" not in ops._timeline_note("Ravi asked for monday", shipment)["note"]
+    # A name we do not know cannot be masked, so the text is not kept.
+    assert ops._timeline_note("spoke to Priya Sharma about it", shipment) == {"note_withheld": True}
 
 
 async def test_detail_shows_timeline_and_writes_but_no_phone_or_tms_response(session_factory):
@@ -372,19 +477,21 @@ async def test_brand_config_create_update_list_and_validation(session_factory):
         assert created.json() == {"brand": "Wakefit", "tone": "formal",
                                   "allowed_actions": ["reattempt", "rto"], "languages": ["en", "ta"]}
 
-        # A second PUT replaces the row; an empty action list is allowed (chat only, no writes).
+        # A second PUT replaces the row.
         updated = await http.put("/api/ops/brand-config/Wakefit", json={
-            "tone": "friendly", "allowed_actions": [], "languages": ["hi"]})
-        assert updated.json() == {"brand": "Wakefit", "tone": "friendly", "allowed_actions": [], "languages": ["hi"]}
+            "tone": "friendly", "allowed_actions": ["rto"], "languages": ["hi"]})
+        assert updated.json() == {"brand": "Wakefit", "tone": "friendly", "allowed_actions": ["rto"], "languages": ["hi"]}
         await http.put("/api/ops/brand-config/boAt", json={
             "tone": "friendly", "allowed_actions": ["prepaid"], "languages": ["en", "hinglish"]})
         listed = (await http.get("/api/ops/brand-config")).json()["data"]
         assert [(row["brand"], row["tone"]) for row in listed] == [("boAt", "friendly"), ("Wakefit", "friendly")]
 
         good = {"tone": "formal", "allowed_actions": ["rto"], "languages": ["en"]}
-        for change in ({"tone": "rude"}, {"allowed_actions": ["refund"]}, {"languages": []}, {"languages": ["fr"]}):
+        for change in ({"tone": "rude"}, {"allowed_actions": ["refund"]}, {"allowed_actions": []}, {"languages": []}, {"languages": ["fr"]}):
             rejected = await http.put("/api/ops/brand-config/Wakefit", json={**good, **change})
             assert rejected.status_code == 422 and isinstance(rejected.json()["detail"], str)
+        # The refused saves changed nothing. An empty list used to switch every action off (M-06).
+        assert (await http.get("/api/ops/brand-config")).json()["data"] == listed
 
 
 async def test_invite_has_the_link_and_is_refused_after_the_end(session_factory, monkeypatch):

@@ -25,6 +25,7 @@ const MESSAGES: Record<string, string> = {
   done_reattempt: "Told the customer the slot is booked",
   done_address: "Told the customer the address is updated",
   done_prepaid: "Sent the payment link",
+  done_prepaid_no_link: "Told the customer how to get the payment link",
   done_rto: "Told the customer the parcel is going back",
   denied: "Asked what to change",
   opt_out_confirmed: "Confirmed that messages will stop",
@@ -42,7 +43,9 @@ const EVENTS: Record<string, string> = {
   ndr_received: "Delivery failed",
   message_received: "Customer replied",
   llm_fallback_used: "AI helped to read the reply",
+  llm_fallback_failed: "AI could not read the reply",
   pincode_rejected: "Pincode rejected",
+  payment_link_missing: "The TMS sent no payment link",
   conversation_closed: "Conversation closed",
   conversation_superseded: "Replaced by a newer conversation",
   handed_to_ops: "Handed to the desk",
@@ -50,6 +53,7 @@ const EVENTS: Record<string, string> = {
   human_takeover: "Desk took over",
   human_release: "Handed back to the agent",
   ops_message_sent: "Desk sent a message",
+  ops_resolved: "Desk closed the chat",
   chat_invite_prepared: "Chat invite prepared",
 };
 
@@ -65,6 +69,8 @@ const HANDOVER_REASONS: Record<string, string> = {
   no_reply: "The customer did not reply",
   not_understood: "Three replies in a row were not clear",
   write_failed: "The TMS could not be updated",
+  write_interrupted: "A TMS write was interrupted: check the shipment there",
+  no_house_number: "The customer gave no house number",
   message_after_close: "The customer wrote again after the chat was closed",
 };
 
@@ -101,5 +107,10 @@ export function timelineText(event: TimelineEvent): TimelineText {
   if (event.type === "conversation_closed") note = `Outcome: ${humanise(get("outcome"))}`;
   if (event.type === "handed_to_ops") note = HANDOVER_REASONS[get("reason")] ?? humanise(get("reason"));
   if (event.type === "pincode_rejected") note = get("reason") === "pincode_not_serviceable" ? "We do not deliver there" : "Not a valid pincode";
+  if (event.type === "ops_resolved") {
+    // The server leaves a note out when it may contain personal details it cannot mask.
+    const about = detail.note_withheld ? "Note not kept: it may hold personal details" : get("note");
+    note = [`Outcome: ${humanise(get("outcome"))}`, about].filter(Boolean).join(" · ");
+  }
   return { title: EVENTS[event.type] ?? humanise(event.type), note, failed: false };
 }

@@ -11,10 +11,14 @@ React + TypeScript + Vite + TanStack Query + Tailwind CSS.
 npm install
 cp .env.example .env      # set VITE_API_BASE to the backend URL
 npm run dev               # http://localhost:5173
-npm run build             # type-check, then build into dist/
+VITE_API_BASE=https://api.example.com npm run build   # type-check, then build into dist/
 ```
 
-Set `VITE_API_BASE=mock` to see the UI on in-memory sample data with no backend (`src/mock.ts`).
+The build stops with a message when `VITE_API_BASE` is missing, `mock`, localhost or not `https://`:
+the address is copied into the bundle, so such a site could never work for a visitor.
+A real environment variable wins over `.env`.
+
+Set `VITE_API_BASE=mock` to see the UI on in-memory sample data with no backend (`src/mock.ts`). This works with `npm run dev` only, never in a production build.
 
 ## Deploy (Render static site)
 

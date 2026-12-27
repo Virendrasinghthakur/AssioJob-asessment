@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 
-/** How long to wait before opening a new stream after the browser has given up on the old one. */
+/**
+ * How long to wait before opening a new stream after the browser has given up on the old one:
+ * 5 s, then 10, 20, 40, and never more than a minute. A server that keeps refusing is not
+ * asked every few seconds for as long as the tab stays open.
+ */
 const REOPEN_AFTER_MS = 5000;
+const REOPEN_AT_MOST_MS = 60_000;
 
 /** True while this browser tab is the one on screen (not a background tab, not a minimised window). */
 function usePageVisible(): boolean {
@@ -20,7 +25,7 @@ function usePageVisible(): boolean {
  * The browser's EventSource reconnects on its own after a network drop. It does
  * not after an error answer: a 502 or 503 from the host's proxy while the server
  * restarts closes it for good. So this hook opens a new stream itself, a few
- * seconds later, whenever it finds the old one closed.
+ * seconds later, whenever it finds the old one closed. It waits longer after each failure.
  *
  * The server does not replay events, so anything published while the stream was
  * down is lost. `onOpen` runs every time a stream opens (the first time and after
@@ -45,6 +50,7 @@ export function useEventSource<T>(
   const visible = usePageVisible();
   // Adding one to this number makes the effect below run again, which opens a new stream.
   const [reopenCount, setReopenCount] = useState(0);
+  const failures = useRef(0); // in a row; a stream that opens sets it back to zero
 
   // Keep the latest handlers in refs so a new function on every render
   // does not close and reopen the stream.
@@ -68,6 +74,7 @@ export function useEventSource<T>(
 
     source.addEventListener(eventName, listener);
     source.onopen = () => {
+      failures.current = 0;
       setConnected(true);
       openHandler.current?.();
     };
@@ -76,7 +83,9 @@ export function useEventSource<T>(
       // CONNECTING here means the browser is already retrying, so leave it alone.
       // CLOSED means it has given up, and only a new EventSource can connect again.
       if (source.readyState === EventSource.CLOSED && reopenTimer === null) {
-        reopenTimer = window.setTimeout(() => setReopenCount((count) => count + 1), REOPEN_AFTER_MS);
+        const wait = Math.min(REOPEN_AFTER_MS * 2 ** failures.current, REOPEN_AT_MOST_MS);
+        failures.current += 1;
+        reopenTimer = window.setTimeout(() => setReopenCount((count) => count + 1), wait);
       }
     };
 

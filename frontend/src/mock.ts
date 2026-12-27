@@ -11,6 +11,7 @@ import type {
   ConversationList,
   ConversationState,
   ConversationSummary,
+  DeskOutcome,
   Invite,
   Language,
   ListFilters,
@@ -207,10 +208,10 @@ function build(seed: Seed, index: number): MockConversation {
 
   const timeline: TimelineEvent[] = [
     { id: `${id}-t0`, type: "ndr_received", detail: { reason_code: seed.reason, attempt_no: 1 }, created_at: minutesAgo(seed.startedMinutesAgo + 4) },
-    { id: `${id}-t1`, type: "conversation_opened", detail: { language: seed.language }, created_at: minutesAgo(seed.startedMinutesAgo) },
+    { id: `${id}-t1`, type: "message_sent", detail: { template: `opening_${seed.reason}` }, created_at: minutesAgo(seed.startedMinutesAgo) },
   ];
   if (seed.chat.some(([sender]) => sender === "customer")) {
-    timeline.push({ id: `${id}-t2`, type: "customer_replied", detail: null, created_at: messages[1].created_at });
+    timeline.push({ id: `${id}-t2`, type: "message_received", detail: null, created_at: messages[1].created_at });
   }
   if (seed.outcome === "no_reply") {
     timeline.push({ id: `${id}-t3`, type: "reminder_sent", detail: null, created_at: last.created_at });
@@ -222,13 +223,13 @@ function build(seed: Seed, index: number): MockConversation {
       detail: { action, ...(error_code ? { error_code } : {}) },
       created_at: last.created_at,
     });
-    return { action, status, payload: { awb }, attempts, error_code, updated_at: last.created_at };
+    return { id: `${id}-w-${action}`, action, status, payload: { awb }, attempts, error_code, updated_at: last.created_at };
   });
   if (seed.state === "handed_to_ops") {
-    timeline.push({ id: `${id}-t4`, type: "handed_to_ops", detail: null, created_at: last.created_at });
+    timeline.push({ id: `${id}-t4`, type: "handed_to_ops", detail: { reason: seed.outcome ?? "write_failed" }, created_at: last.created_at });
   }
   if (seed.takeover) {
-    timeline.push({ id: `${id}-t5`, type: "ops_takeover", detail: null, created_at: last.created_at });
+    timeline.push({ id: `${id}-t5`, type: "human_takeover", detail: null, created_at: last.created_at });
   }
 
   return {
@@ -248,7 +249,8 @@ function build(seed: Seed, index: number): MockConversation {
   };
 }
 
-const store: MockConversation[] = SEEDS.map(build);
+// The PURE mark lets a production build leave this whole file out: nothing there uses it.
+const store: MockConversation[] = /* @__PURE__ */ SEEDS.map(build);
 
 function find(id: string): MockConversation {
   const found = store.find((c) => c.summary.id === id);
@@ -298,7 +300,7 @@ export function listConversations(filters: ListFilters): Promise<ConversationLis
     .map((c) => c.summary)
     .filter((s) => !filters.outcome || s.outcome === filters.outcome)
     .filter((s) => {
-      const needsPerson = s.state === "handed_to_ops" || s.human_takeover;
+      const needsPerson = !s.opted_out && (s.state === "handed_to_ops" || s.human_takeover);
       if (filters.view === "needs_person") return needsPerson;
       if (filters.view === "in_progress") return !needsPerson && s.state !== "closed" && s.state !== "opted_out";
       if (filters.view === "rescued") return ["reattempt", "address_update", "prepaid"].includes(s.outcome ?? "");
@@ -327,7 +329,15 @@ export function getConversation(id: string): Promise<ConversationDetail> {
 export function setTakeover(id: string, on: boolean): Promise<ConversationSummary> {
   const c = find(id);
   c.summary.human_takeover = on;
-  c.timeline.push({ id: newId("evt"), type: on ? "ops_takeover" : "ops_release", detail: null, created_at: new Date().toISOString() });
+  c.timeline.push({ id: newId("evt"), type: on ? "human_takeover" : "human_release", detail: null, created_at: new Date().toISOString() });
+  return delay({ ...c.summary });
+}
+
+export function resolveConversation(id: string, outcome: DeskOutcome, note: string): Promise<ConversationSummary> {
+  const c = find(id);
+  const now = new Date().toISOString();
+  Object.assign(c.summary, { state: "closed", outcome, resolved_at: now, human_takeover: false });
+  c.timeline.push({ id: newId("evt"), type: "ops_resolved", detail: { outcome, ...(note ? { note } : {}) }, created_at: now });
   return delay({ ...c.summary });
 }
 
@@ -367,12 +377,16 @@ export function getMetrics(): Promise<Metrics> {
     if (s.outcome) by_outcome[s.outcome] = (by_outcome[s.outcome] ?? 0) + 1;
     by_reason[s.reason_code] = (by_reason[s.reason_code] ?? 0) + 1;
   }
-  const resolved = all.filter((s) => s.resolved_at).length;
+  const resolved = all.filter((s) => s.outcome === "rto" || rescuedOutcomes.includes(s.outcome ?? "")).length;
   const rescued = all.filter((s) => s.outcome && rescuedOutcomes.includes(s.outcome)).length;
+  const invited = (c: MockConversation) => c.timeline.some((event) => event.type === "chat_invite_prepared");
+  const contactedChats = store.filter((c) => invited(c) || c.messages.some((m) => m.sender === "customer"));
+  const rescuedContacted = contactedChats.filter((c) => rescuedOutcomes.includes(c.summary.outcome ?? "")).length;
   return delay({
-    total: all.length, contacted: all.length, resolved, rescued,
-    rescued_pct: Math.round((rescued / all.length) * 1000) / 10,
-    handed_to_ops: all.filter((s) => s.state === "handed_to_ops").length,
+    total: all.length, chats_opened: all.length, contacted: contactedChats.length, resolved, rescued,
+    rescued_pct: Math.round((rescuedContacted / contactedChats.length) * 1000) / 10,
+    median_minutes_to_open: 4, opened_within_30_min_pct: 92.3,
+    handed_to_ops: all.filter((s) => !s.opted_out && (s.state === "handed_to_ops" || s.human_takeover)).length,
     opted_out: all.filter((s) => s.opted_out).length,
     median_minutes_to_resolve: 14,
     by_outcome, by_reason, cost_per_rescued_inr: 0.42,

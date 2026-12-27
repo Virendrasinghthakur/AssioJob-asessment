@@ -289,3 +289,44 @@ def test_offer_of_redelivery_with_a_promise_is_still_caught():
     assert guard.violates("We can offer re-delivery free")
     assert guard.violates("We can offer re-delivery and 10% off")
     assert guard.violates("special offer on re-delivery")
+
+
+# ---- "you do not have to pay" and "we will pay you" (audit finding L-07) --------
+
+NOTHING_TO_PAY = [
+    "You don't have to pay", "you don\u2019t have to pay anything", "You do not need to pay for this order",
+    "you wont have to pay", "No need to pay", "no need to pay anything", "There is nothing to pay",
+    "we will pay you back", "We'll pay you for the trouble", "we will give you 100 rupees", "We will send you Rs 100",
+    "paise nahi lagenge", "Aapko paise nahi dene honge", "koi paisa nahi lagega", "kuch nahi dena hoga",
+    "paise dene ki zaroorat nahi", "payment nahi karna padega", "hum aapko 100 rupaye denge",
+    "पैसे नहीं देने होंगे", "पैसे नहीं लगेंगे", "कुछ नहीं देना पड़ेगा", "भुगतान नहीं करना होगा",
+    "पैसे देने की ज़रूरत नहीं है", "हम आपको 100 रुपये देंगे",
+    "பணம் செலுத்த வேண்டாம்", "பணம் கட்டத் தேவையில்லை", "எதுவும் கொடுக்க வேண்டியதில்லை",
+    "உங்களுக்கு 100 ரூபாய் தருகிறோம்",
+]
+
+
+@pytest.mark.parametrize("text", NOTHING_TO_PAY)
+def test_nothing_to_pay_is_a_promise(text):
+    assert guard.violates(text) is True
+
+
+# What the desk really writes about paying online instead of cash.
+PAYING_ONLINE = [
+    "You don't have to pay cash, please use the payment link",
+    "You do not need to pay in cash at the door",
+    "You don't have to pay now, only when the parcel arrives",
+    "No need to pay the courier, the payment link is enough",
+    "You have to pay Rs 1299 online",
+    "We will send you a payment link for Rs 1299",
+    "cash nahi dena hoga, online payment kar dijiye",
+    "Cash payment nahi karna hoga, link se pay kijiye",
+    "Aapko 1299 rupaye dene honge", "aap 1299 rupaye denge", "Kya aapko 1299 rupaye ka payment link mila?",
+    "नकद पैसे नहीं देने होंगे, लिंक से भुगतान कीजिए", "आपको 1299 रुपये देने होंगे", "आप 1299 रुपये देंगे",
+    "ரொக்கப் பணம் கொடுக்க வேண்டாம், லிங்கில் செலுத்துங்கள்", "நீங்கள் 1299 ரூபாய் செலுத்த வேண்டும்",
+]
+
+
+@pytest.mark.parametrize("text", PAYING_ONLINE)
+def test_paying_online_is_not_a_promise(text):
+    assert guard.violates(text) is False

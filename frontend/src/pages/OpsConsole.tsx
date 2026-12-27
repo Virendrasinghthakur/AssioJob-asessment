@@ -6,6 +6,7 @@ import { useEventSource } from "../useEventSource";
 import { ConversationDetail } from "../components/ConversationDetail";
 import { ConversationList } from "../components/ConversationList";
 import { MetricsPanel } from "../components/MetricsPanel";
+import { usePageTitle } from "../usePageTitle";
 import { useStoredFlag } from "../useStoredFlag";
 import { SimulateNdr } from "../components/SimulateNdr";
 
@@ -23,6 +24,7 @@ function useDebounced<T>(value: T, ms: number): T {
 }
 
 export default function OpsConsole() {
+  usePageTitle("Dellivery NDR desk");
   const queryClient = useQueryClient();
   const [filters, setFilters] = useState<ListFilters>({ page: 1, per_page: 20 });
   const debouncedFilters = useDebounced(filters, 300);
