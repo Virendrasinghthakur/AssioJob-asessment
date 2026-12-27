@@ -170,7 +170,7 @@ Starting the backend starts the poller, which opens a conversation for every ope
 | `DATABASE_URL` | Postgres URL; converted for asyncpg in `app/db.py` |
 | `TMS_BASE_URL`, `TMS_API_KEY` | sandbox URL and the key the poller and webhook use |
 | `GOOGLE_API_KEY`, `LLM_MODEL` | Gemini fallback; without a key the fallback is simply off |
-| `EVAL_HOOKS_ENABLED` | mounts `/api/eval/*` |
+| `EVAL_HOOKS_ENABLED` | must be `true` to mount `/api/eval/*`. The hooks are **off** (404) when it is unset or anything else; the server logs a warning at start-up |
 | `REMINDER_AFTER_MINUTES`, `HANDOFF_AFTER_MINUTES` | silence before the one reminder (30) and the hand-over (60) |
 | `POLL_INTERVAL_SECONDS` | time between sweeps of open NDRs (300) |
 | `OPS_CONTACT` | shown to the customer on a polite close |
@@ -181,7 +181,7 @@ Starting the backend starts the poller, which opens a conversation for every ope
 
 ```bash
 cd backend
-pytest                                             # 1,637 tests
+pytest                                             # 2,216 tests
 PYTHONIOENCODING=utf-8 python ../eval/run_samples.py
 # PowerShell: $env:PYTHONIOENCODING='utf-8'; python ..\eval\run_samples.py
 ```
@@ -205,7 +205,8 @@ contain day or slot words, prompt injection).
 
 - `dellivery-ndr-api`: `pip install -e .`, then `alembic upgrade head && uvicorn ...`; health check
   on `/health`. Set `DATABASE_URL` (Neon), `TMS_API_KEY`, `GOOGLE_API_KEY` and `FRONTEND_ORIGIN` in
-  the dashboard. Region Ohio, next to the Neon database.
+  the dashboard; `EVAL_HOOKS_ENABLED=true` comes from the blueprint (set it by hand if the service was
+  created without the blueprint, otherwise the graders' hooks return 404). Region Ohio, next to the Neon database.
 - `dellivery-ndr-console`: static build of `frontend/`, with `VITE_API_BASE` set to the API URL and
   a rewrite to `index.html` so chat links open directly.
 
@@ -230,16 +231,27 @@ A free Render service sleeps when idle, and the scheduler sleeps with it, so an 
 ## Known gaps
 
 - The console and its API have no authentication. Phone numbers are masked on screen; addresses are shown.
+  A conversation id is the customer's only "login" to the chat, and the console API lists those ids.
+  So anyone who can reach the console API can read an id and then post as that customer, which can
+  lead to a real TMS write (a return, an opt-out, a re-attempt). This follows from the decision to
+  keep the console open, and it is not changed in this submission because the automated graders
+  must be able to use the console without credentials. Production needs a login on the console API.
+- "Simulate NDR" is open too. It is limited to 10 per minute for the whole server, in memory, so the
+  limit starts again after a restart.
 - The chat link is not sent automatically. "Invite customer" on the console prepares the message in the
   customer's language, and a person sends it. Automatic sending needs an SMS or WhatsApp business account.
 - The webhook has no authentication. It takes only the AWB from the request and reads the event from
   the TMS. The real `ndr.created` payload has not been captured yet, so several shapes are accepted.
 - One conversation per AWB is guaranteed only within one process (no unique index).
 - A bare locality name with no address word ("flat", "road", "nagar" ...) could still reach the LLM.
+- A name written in a different script from the one stored (the TMS has "Ravi Kumar", the customer
+  types "रवि कुमार") is not masked by pattern. It is kept from the LLM only by a coarser gate: a
+  message with a title or family word followed by another word, two capitalised words in a row, or
+  a number of 3+ digits is not sent at all. A lone name with none of these hints can still get through.
 - Brand config: allowed actions and languages are enforced; tone only changes the greeting name.
   Opening and clarifying messages still list options a brand has switched off.
-- In the harness, 2 of 84 Hinglish sample conversations get a reply in another language (all other
-  languages match); the cause has not been investigated.
+- In the harness, 2 of 84 Hinglish sample conversations get a reply in another language. Both are a
+  single bare "STOP": the TMS language hint is never Hinglish and the message itself carries no signal.
 - "Rescued" means an outcome was booked. Whether the re-attempt was delivered is not visible in the sandbox.
 - Today's slots are not checked against the clock: "today morning" asked at 6 pm is accepted, as the TMS does.
 - The desk can chat during a takeover but cannot write to the TMS from the console.

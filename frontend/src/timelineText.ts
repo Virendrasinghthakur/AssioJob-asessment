@@ -19,6 +19,7 @@ const MESSAGES: Record<string, string> = {
   pincode_not_serviceable: "Asked for another pincode: not served",
   confirm_reattempt: "Read the new delivery slot back",
   confirm_address: "Read the new address back",
+  confirm_address_no_landmark: "Read the new address back (no landmark)",
   confirm_prepaid: "Asked to confirm online payment",
   confirm_rto: "Asked to confirm the return",
   done_reattempt: "Told the customer the slot is booked",

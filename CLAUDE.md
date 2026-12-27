@@ -240,7 +240,7 @@ The start hook always returns a new conversation. If the same AWB under the same
 
 **Decided (decision 3 in `docs/plan.md`):** if the day asked for is a Sunday or out of range, we offer the next valid day and ask the customer to confirm. Nothing is written without a yes. The pack does not say what the graders expect here.
 
-**Address:** need `line1` (with house number), `landmark`, and a 6-digit `pincode`. Reject a pincode that is not 6 digits or that `/v1/pincodes/{pincode}` says is not serviceable, and ask again. Call the pincode check before writing the address. (The TMS itself requires only `line1` and `pincode`; collecting a landmark is our stricter rule, decision 4.)
+**Address:** need `line1` (with house number), `landmark`, and a 6-digit `pincode`. Reject a pincode that is not 6 digits or that `/v1/pincodes/{pincode}` says is not serviceable, and ask again. Call the pincode check before writing the address. (The TMS itself requires only `line1` and `pincode`; collecting a landmark is our stricter rule, decision 4.) We ask for the landmark once; if the customer says there is none, we go on without it, read the address back as "no landmark" and leave the field out of the write.
 
 **Confirmation:** read the outcome back and wait for a yes before any write, except opt-out.
 

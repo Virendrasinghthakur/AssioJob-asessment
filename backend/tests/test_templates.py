@@ -30,6 +30,7 @@ CONTRACT = {
     "pincode_not_serviceable": {"pincode"},
     "confirm_reattempt": {"day", "slot"},
     "confirm_address": {"line1", "landmark", "pincode"},
+    "confirm_address_no_landmark": {"line1", "pincode"},
     "confirm_prepaid": {"amount"},
     "confirm_rto": set(),
     "done_reattempt": {"day", "slot"},
@@ -162,7 +163,7 @@ def test_refused_opening_does_not_accuse():
 def test_confirmations_say_what_to_reply():
     yes_word = {"en": "YES", "hinglish": "YES", "hi": "हाँ", "ta": "ஆம்"}
     no_word = {"en": "NO", "hinglish": "NO", "hi": "नहीं", "ta": "இல்லை"}
-    keys = ("confirm_reattempt", "confirm_address", "confirm_prepaid",
+    keys = ("confirm_reattempt", "confirm_address", "confirm_address_no_landmark", "confirm_prepaid",
             "confirm_rto", "offer_next_valid_day")
     for key in keys:
         for language in LANGUAGES:
@@ -246,3 +247,18 @@ def test_slot_label():
     assert templates.slot_label("evening", "ta") == "மாலை"
     with pytest.raises(KeyError):
         templates.slot_label("midnight", "en")
+
+
+def test_an_empty_name_or_brand_still_reads_properly():
+    # The state machine passes "" for a name or brand it will not show.
+    for key in ("opening_CUSTOMER_NOT_REACHABLE", "opening_COD_NOT_READY", "reminder"):
+        for language in LANGUAGES:
+            values = {name: "" for name in CONTRACT[key]}
+            text = templates.render(key, language, **values)
+            assert " ," not in text and "  " not in text, (key, language, text)
+            with_values = render(key, language)
+            assert len(text) < len(with_values)
+    assert templates.render("reminder", "en", name="", brand="").startswith(
+        "Hello, a reminder from Dellivery: we could not deliver your order. ")
+    assert templates.render("chat_invite", "en", brand="", link="L").startswith(
+        "Hello, this is Dellivery. We could not deliver your order. ")

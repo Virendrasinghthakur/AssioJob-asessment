@@ -479,8 +479,13 @@ async def prepare_invite(conversation_id: str, session: AsyncSession = Depends(g
 
     shipment = await session.get(Shipment, conversation.awb)
     link = f"{config.CHAT_BASE_URL}/chat/{conversation.id}"
-    text = templates.render("chat_invite", conversation.language, brand=shipment.brand or "", link=link)
-    guard.check_outgoing(text)
+    # The brand comes from the TMS, so it gets the same check as in the agent's
+    # own messages: a "brand" that is a link or a promise is left out.
+    brand = machine.safe_to_show(shipment.brand, digits_allowed=True)
+    text = templates.render("chat_invite", conversation.language, brand=brand, link=link)
+    # The guard reads the wording without the link: a web address is not a promise,
+    # but its letters could match one by accident.
+    guard.check_outgoing(templates.render("chat_invite", conversation.language, brand=brand, link=""))
 
     session.add(TimelineEvent(awb=conversation.awb, type="chat_invite_prepared", detail={}))
     await session.commit()

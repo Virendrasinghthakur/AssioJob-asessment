@@ -289,6 +289,18 @@ TEMPLATES = {
         "பின்கோடு {pincode}. இது சரியா? "
         + _YES_NO_TA + 'மாற்ற வேண்டுமென்றால் "இல்லை" என்று அனுப்புங்கள்.',
     },
+    # The customer told us there is no landmark: read back what will be written.
+    "confirm_address_no_landmark": {
+        "en": "To confirm your address: {line1}, pincode {pincode}, with no landmark. "
+        "Is that right? Reply YES to confirm or NO to change it.",
+        "hinglish": "Confirm kar lete hain, aapka address: {line1}, pincode {pincode}, "
+        "koi landmark nahi. Kya ye sahi hai? Sahi hai to YES likhiye, badalna hai to NO.",
+        "hi": "पक्का कर लेते हैं, आपका पता: {line1}, पिनकोड {pincode}, कोई लैंडमार्क नहीं। "
+        "क्या यह सही है? " + _YES_NO_HI + 'बदलना है तो "नहीं" लिखें।',
+        "ta": "உறுதி செய்கிறோம், உங்கள் முகவரி: {line1}, பின்கோடு {pincode}, "
+        "லேண்ட்மார்க் இல்லை. இது சரியா? "
+        + _YES_NO_TA + 'மாற்ற வேண்டுமென்றால் "இல்லை" என்று அனுப்புங்கள்.',
+    },
     "confirm_prepaid": {
         "en": "To confirm: you will pay ₹{amount} online instead of cash, and we will send "
         "you a payment link. Is that right? "
@@ -489,8 +501,16 @@ def render(key: str, language: str, **values) -> str:
     Raises KeyError for an unknown key, an unknown language, or a placeholder
     that was not given. We want a loud failure in tests rather than a customer
     seeing "{name}" in a message.
+
+    An empty `name` or `brand` (we have none, or the state machine decided not
+    to show it) must still read properly, so its place in the sentence is
+    removed with it: "Hello, this is Dellivery about your order."
     """
     template = TEMPLATES[key][language]
+    if values.get("name") == "":
+        template = template.replace(" {name},", ",")        # "Hello {name}," -> "Hello,"
+    if values.get("brand") == "":
+        template = template.replace("{brand} ", "")         # "your {brand} order" -> "your order"
     return template.format(**values)
 
 

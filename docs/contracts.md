@@ -72,6 +72,7 @@ Keys and their `{placeholders}`:
 | `pincode_not_serviceable` | pincode | we do not deliver there; ask for another |
 | `confirm_reattempt` | day, slot | read back; yes/no |
 | `confirm_address` | line1, landmark, pincode | read back; yes/no |
+| `confirm_address_no_landmark` | line1, pincode | read back when the customer has no landmark; yes/no |
 | `confirm_prepaid` | amount | read back; yes/no |
 | `confirm_rto` | | read back: cancel and return to seller; yes/no |
 | `done_reattempt` | day, slot | written; goodbye |

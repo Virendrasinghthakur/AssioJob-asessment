@@ -52,13 +52,22 @@ ENGLISH_WORDS = frozenset("""
     people time there here any some all very
 """.split())
 
+# Short answers that people type in the same Roman letters whatever language
+# they are chatting in. Our Hinglish read-back even asks for the word "YES".
+# A message made only of these says nothing about the language, so the
+# conversation keeps the language it already has.
+NEUTRAL_ANSWERS = frozenset("""
+    yes yeah yep yup ya no nope ok okay okk k kk y n sure done fine
+    please pls sir madam thanks thank you
+""".split())
+
 
 def detect(text: str, hint: str | None = None) -> str:
     """Return the language of `text`.
 
     `hint` is the language we used last time (or the TMS preferred_language).
     It is only used when the text itself gives no signal, for example "STOP",
-    "ok", an emoji or a bare pincode.
+    "ok", "YES", an emoji or a bare pincode.
     """
     text = text or ""
 
@@ -71,6 +80,13 @@ def detect(text: str, hint: str | None = None) -> str:
 
     # 2. Roman letters: count the words that give each language away.
     words = ROMAN_WORD.findall(text.lower())
+
+    # "YES" after a Hinglish or Hindi read-back must not switch the chat to
+    # English: a message of neutral answer words only keeps the current language.
+    only_neutral_answers = bool(words) and all(word in NEUTRAL_ANSWERS for word in words)
+    if only_neutral_answers and hint in LANGUAGES:
+        return hint
+
     hinglish_count = sum(1 for word in words if word in HINGLISH_WORDS)
     english_count = sum(1 for word in words if word in ENGLISH_WORDS)
 

@@ -19,7 +19,7 @@ Read this first when resuming in a new session. Then read `CLAUDE.md` (the brief
 | 7. LLM fallback, brand config, cost metric | Done |
 | 8. Docs and submission | README, CLAUDE.md, discovery and walkthrough notes written |
 
-Test suite: 1,637 tests. Sun 27 Dec: all passed except the 28 for write-back, jobs, db and webhook, which last passed on Sat 26 Dec (that code is unchanged). Samples: 300/300. About one minute on a local Postgres; run it in parts on Neon.
+Test suite: 2,216 tests, all passed on Sun 27 Dec against a local Postgres (about three and a half minutes). Samples: 300/300.
 
 ## Done on 25 and 26 Dec
 
@@ -44,12 +44,27 @@ Test suite: 1,637 tests. Sun 27 Dec: all passed except the 28 for write-back, jo
 - After a side question at the read-back ("give me a discount") the agent now repeats the read-back, so
   a "yes" can only confirm that outcome.
 
+## API review fixes (Sun 27 Dec)
+
+- `.env.example`: comments moved onto their own lines; `config.py` now also ignores a trailing ` # comment`.
+  Before, `cp .env.example .env` put the comment text into `FRONTEND_ORIGIN` and CORS refused localhost.
+- Metrics: `superseded` conversations are left out of `total`, `contacted` and `by_reason` (they stay in `by_outcome`).
+- `POST /api/ops/simulate-ndr`: at most 10 per rolling minute for the whole process, then 429.
+- No `DATABASE_URL`: database endpoints answer 503 with a clear `detail` instead of crashing.
+- An unexpected error answers a JSON 500 that keeps its CORS headers (`CatchServerErrors` in `main.py`,
+  placed inside the CORS middleware). Only the error type, path and code line are logged.
+- Input limits: the eval message hook has the 2,000-character limit (422); NUL characters are removed from
+  messages and search filters; `last_message` in a summary is the first 200 characters.
+
 ## Next steps, in order
 
 1. Deploy (phase 4). Needs from the owner: a public GitHub repo with this code pushed, and a Render
    account connected to it. `render.yaml` is a blueprint for both services (untested). Region Ohio, next
    to Neon. Env vars to set on Render: `DATABASE_URL`, `TMS_API_KEY`, `GOOGLE_API_KEY`, `FRONTEND_ORIGIN`,
-   and `VITE_API_BASE` on the static site. Add an uptime pinger on `/health`.
+   `EVAL_HOOKS_ENABLED=true` (without it the graders' hooks return 404; the blueprint sets it, a service
+   created by hand does not), and `VITE_API_BASE` on the static site. The API logs a `configuration:`
+   warning at start-up if `DATABASE_URL`, `EVAL_HOOKS_ENABLED` or `TMS_API_KEY` is missing: read the first
+   log lines after the deploy. Add an uptime pinger on `/health`.
 2. After deploy:
    - Register the webhook: `POST /v1/webhooks {"url": "https://<api>/api/webhook/ndr"}`, create a test NDR,
      and read the logs for "ndr webhook received, top-level keys" to learn the real payload shape.
@@ -109,7 +124,9 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 ## Known gaps to state in the README
 
 - The chat link is not sent automatically: that needs an SMS or WhatsApp business account.
-- Console has no login (decision 6).
+- Console has no login (decision 6). Consequence, stated in the README: the console API lists conversation
+  ids, so anyone who can reach it can post as a customer and cause a real TMS write. Not changed, because the
+  graders must use the console without credentials.
 - Webhook has no authentication; it takes only the AWB from the request and reads the event from the TMS.
 - One conversation per AWB is guaranteed only within one process (no unique index). Fine on one Render instance.
 - PII and the LLM: known values, phones, emails and numbers of 5+ digits are masked, and messages with
@@ -118,7 +135,7 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
   clarify messages still list options a brand has switched off. Reminders ignore tone.
 - "Rescued" means an outcome was booked; actual delivery success is not visible in the sandbox.
 - Today's slots are not checked against the clock ("today morning" asked at 6 pm is accepted, as the TMS does).
-- 2 of 84 Hinglish sample conversations get a reply in another language; not yet investigated.
+- 2 of 84 Hinglish sample conversations get a reply in another language: both are a single bare "STOP" with no language signal.
 - TMS unknowns: Sunday error code, webhook payload, idempotency key lifetime, what a lost response looks like.
 - The probe left a junk webhook URL (`not-a-url`) registered on the sandbox tenant.
 
@@ -142,3 +159,22 @@ $env:DATABASE_URL='postgresql+asyncpg://dellivery:dellivery@localhost:55432/dell
 - No new dependency without asking. Never log or send to the LLM a real name, phone or address.
 - The owner wants parallel execution with subagents. Give each agent its own files, tell it not to commit,
   and review and commit its work yourself.
+
+## Code review of Sun 27 Dec
+
+Five reviewers covered the whole application; every finding was fixed or is listed here.
+
+- State machine: only a strict yes decided by code writes. A hedge ("ok wait"), a refusal that starts with
+  a yes-word, or a yes from the LLM repeats the read-back. Some true yeses with extra words are asked again.
+- Parser: false opt-outs on "bus stop", negated yeses, re-attempts read as returns, "phone pe", the wrong
+  day when two days are named, slow regexes (only the first 500 characters are parsed).
+- Safety: the promise guard reads look-alike and spread-out spellings; names, numbers and instruction-like
+  text are kept from the model; the model can no longer answer "confirm"; a customer name or brand that is a
+  link or a promise is left out of our messages.
+- TMS and jobs: a write interrupted by a restart is handed to ops after five minutes; one shared HTTP
+  client; the webhook checks our database before the TMS; the poller pauses between pages.
+- API and frontend: see the commits of that day.
+
+Left open on purpose: the guard is vocabulary only, so "We cannot give a discount" is blocked too; a single
+unknown name with no title or family word can still reach the model; "I want my money" starts a re-attempt
+question; the console API has no login.

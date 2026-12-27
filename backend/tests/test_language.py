@@ -103,6 +103,24 @@ def test_no_signal_uses_the_hint(text):
     assert detect(text, hint="fr") == "en"      # an unknown hint is ignored
 
 
+# Review finding 6: our Hinglish read-back asks the customer to type "YES". A bare
+# yes or no is the same word in every language, so it must not switch the chat to English.
+@pytest.mark.parametrize("text", ["YES", "Yes", "yes.", "No", "NO", "y", "n", "yes please", "Okay, thanks", "sure"])
+def test_a_neutral_answer_keeps_the_current_language(text):
+    for hint in ("en", "hinglish", "hi", "ta"):
+        assert detect(text, hint=hint) == hint
+    assert detect(text) == "en"                 # no hint: default to English
+    assert detect(text, hint="fr") == "en"      # an unknown hint is ignored
+
+
+def test_an_answer_with_other_words_still_shows_its_language():
+    assert detect("Yes, correct", hint="hinglish") == "en"
+    assert detect("No, deliver tomorrow", hint="hi") == "en"
+    assert detect("haan ok", hint="en") == "hinglish"
+    assert detect("ok sir", hint="ta") == "ta"          # "sir" alone must not turn a Tamil chat into Hinglish
+    assert detect("ok ठीक है", hint="en") == "hi"
+
+
 def test_hint_does_not_override_a_clear_signal():
     assert detect("Please deliver tomorrow", hint="ta") == "en"
     assert detect("kal bhej do", hint="en") == "hinglish"
